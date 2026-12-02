@@ -84,7 +84,7 @@ MANAGED='{
   },
   "hooks": {
     "Notification": [
-      { "matcher": "*", "hooks": [ { "type": "command", "command": "~/.claude/hooks/notify-tmux.sh" } ] }
+      { "matcher": "permission_prompt|worker_permission_prompt|agent_needs_input|elicitation_dialog|elicitation_url_dialog", "hooks": [ { "type": "command", "command": "~/.claude/hooks/notify-tmux.sh" } ] }
     ],
     "PreToolUse": [
       { "matcher": "Edit|Write", "hooks": [ { "type": "command", "command": "~/.claude/hooks/chezmoi-preflight.sh" } ] },
@@ -100,7 +100,8 @@ MANAGED='{
       { "matcher": "Bash", "hooks": [ { "type": "command", "command": "~/.claude/hooks/wiki-update-reminder.sh" } ] }{{ end }}
     ],
     "Stop": [
-      { "hooks": [ { "type": "command", "command": "~/.claude/hooks/code-review-before-done.sh" } ] }
+      { "hooks": [ { "type": "command", "command": "~/.claude/hooks/code-review-before-done.sh" } ] },
+      { "hooks": [ { "type": "command", "command": "~/.claude/hooks/notify-tmux.sh" } ] }
     ]
   }
 }'
