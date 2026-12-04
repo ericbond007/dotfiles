@@ -272,7 +272,7 @@ Promoted from jailBird after three cold reviews of one deploy-and-money spec fou
    - **Exception for alerts (governs class 3 too): a proof never reaches Dave's inbox** (Dave, 2026-10-29: *"I dont want those emails unless its actually a problem"*, after a jailBird rollout's two planned proof firings emailed him).
      - **Silence first.** Put a silence in place BEFORE the deliberate firing.
        → mechanics: `~/.claude/skills/wiring-fleet-monitoring/SKILL.md` § "6. Proving an alert fires — without emailing Dave (silence first)" (the silence shape and `endsAt`, the `group_interval` lapse, the `suppressed`/`silencedBy` pass, `amtool config routes test --verify.receivers`, why the email hop gets no test page).
-     - **Real problems still email as normal**, provided the silence stays narrow and short.
+     - **Real problems elsewhere still email as normal**, provided the silence stays narrow and no longer than that skill's § 6 sizes it (it ends by itself; it is never expired by hand); a real failure of the silenced target itself does not email until then.
 
 **Process:** at least **two cold reviews** (a reviewer who did not write it — Opus or better) before planning; verify each reported blocker against the code before adopting it; expect each pass to find narrower issues and stop when one reports nothing material. The checklist, in order: live-script sourcing · what-else-trips-this · alert traced + proven (to Alertmanager, silenced) · default branch · concurrent/reboot/rollback per step · facts cited or probed · thresholds above the ceiling · consistency pass · every safeguard observed firing once · ≥2 cold reviews.
 
