@@ -1,0 +1,5 @@
+#!/bin/bash
+# ExecCondition of forgejo-runner.service: may this host's runner start now? (design section 6)
+# Runs as root (the "+" prefix) but with the unit's PATH, which starts inside the runner's tree.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+exec /usr/local/lib/ci-queue/ciq start-check

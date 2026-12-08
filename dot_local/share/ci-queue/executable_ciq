@@ -1,0 +1,58 @@
+#!/bin/bash
+# ciq <subcommand>: root helper of ci-queue. Runs on the two runner hosts only.
+# A fixed PATH: as the unit's start check this runs as root with the UNIT's PATH, which begins
+# with a directory inside the runner account's own tree.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+set -uo pipefail
+CIQ_LIB=${CIQ_LIB:-/usr/local/lib/ci-queue}
+# shellcheck source=/dev/null
+. "$CIQ_LIB/lib.sh" || exit 1
+[[ $EUID == 0 ]] || { echo "ciq: must run as root" >&2; exit 2; }
+install -d -m 0755 "$CIQ_DIR"
+host=$(ciq_host)
+[[ $host == flattop || $host == serp ]] || { ciq_log "unknown host '$host': doing nothing"; [[ ${1:-} == reconcile ]] && exit 0; exit 1; }
+locked() { local w=$1; shift; exec 9>"$CIQ_DIR/lock"; flock -w "$w" 9 || { ciq_log "lock busy for $w s"; return 1; }; "$@"; }
+only() { [[ $host == "$1" ]] || { echo "ciq: '$2' belongs on $1, this is $host" >&2; exit 2; }; }
+sub=${1:-}; shift || true
+case $sub in
+  state-get)     only serp "$sub"; state_read_local;;
+  state-set)     only serp "$sub"; locked 20 state_set "${1:-}";;
+  state-set-if)  only serp "$sub"; locked 20 state_set_if "${1:-}" "${2:-}";;
+  hb-put)        only serp "$sub"; hb_put "${1:-}" "${2:-}";;
+  cache-get)     only flattop "$sub"; cache_get;;
+  offrec-get)    only flattop "$sub"; offrec_get;;
+  offrec-write)  only flattop "$sub"; locked 110 offrec_write "${1:-}" "${2:-}";;   # may wait out a slow reconcile
+  offrec-clear)  only flattop "$sub"; locked 110 offrec_clear;;
+  runner-state)  runner_state;;
+  doctor)        "$CIQ_LIB/doctor";;
+  reconcile)     # the timer's entry point: never fails the unit
+                 locked 20 reconcile || ciq_log "reconcile did not complete"; exit 0;;
+  start-check)   # ExecCondition: no lock (the reconciler holds it while it starts the unit)
+    if [[ $host == flattop ]]; then
+      state=$(cache_get); off=0; [[ $(offrec_get) == none ]] || off=1
+      start_allowed flattop "${state%% *}" "$off" stale || { ciq_log "start refused on flattop: state '${state%% *}', off record $off"; exit 1; }
+    else
+      state=$(state_read_local); hbf=$(hb_get flattop)
+      start_allowed serp "${state%% *}" 0 "$hbf" || { ciq_log "start refused on serp: state '${state%% *}', flattop's heartbeat says $hbf"; exit 1; }
+      # Phase 2b-1a: the job-reach rules must be in force
+      fail() { ciq_log "start refused: $1 (fix: systemctl reload-or-restart fleetci-firewall)"; exit 1; }
+      out=$(nft list chain inet fleetci output 2>/dev/null) || fail "table inet fleetci is not loaded"
+      u=$(id -u forgejo-runner 2>/dev/null) || fail "account forgejo-runner not found"
+      grep -q "meta skuid $u jump runner_out" <<<"$out" || fail "the output chain does not send uid $u's packets to runner_out"
+      nft list chain inet fleetci runner_out 2>/dev/null | grep -q 'c_out_rej.*jump out_rej' || fail "runner_out does not end in its reject"
+      nft list chain inet fleetci runner_lo >/dev/null 2>&1 || fail "chain runner_lo is missing"
+      nft list set inet fleetci allowed_cg 2>/dev/null | grep -q '"system.slice/docker.service"' || fail "docker's cgroup is not in the allowed set"
+    fi
+    exit 0;;
+  facts)         # one key=value per line, for `ci-queue status`
+    echo "host=$host"; echo "runner=$(runner_state)"
+    if [[ $host == flattop ]]; then
+      echo "offrec=$(offrec_get)"; echo "cache=$(cache_get)"
+    else
+      echo "state=$(state_read_local)"
+      for h in flattop serp; do echo "hb_$h=$(hb_get $h) age=$(hb_age $h)s"; done
+    fi
+    if "$CIQ_LIB/doctor" >/dev/null 2>&1; then echo "doctor=ok"; else echo "doctor=FAIL"; fi
+    echo "timer=$(systemctl is-active ci-queue-reconcile.timer 2>/dev/null)";;
+  *) echo "ciq: unknown subcommand '$sub'" >&2; exit 2;;
+esac

@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# ci-queue library (fleet CI, design section 6). Sourced by ciq and by the tests; sourcing
+# it has no side effects. State lives under $CIQ_DIR (default /var/lib/ci-queue).
+CIQ_DIR=${CIQ_DIR:-/var/lib/ci-queue}
+CIQ_LIB=${CIQ_LIB:-/usr/local/lib/ci-queue}
+CIQ_UNIT=${CIQ_UNIT:-forgejo-runner.service}
+CIQ_FRESH=${CIQ_FRESH:-180}                 # a heartbeat older than this says nothing
+CIQ_SERP_SSH=${CIQ_SERP_SSH:-serpentii}     # never the bare name "serp" (it resolves to the WAN)
+
+ciq_host() { local h=${CIQ_HOST:-$(hostname -s)}; [[ $h == serpentii ]] && h=serp; echo "$h"; }
+ciq_log() { echo "ci-queue: $*" >&2; }
+
+# ---- the recorded state (serp): one line "host counter epoch" ---------------------------
+state_valid() { [[ $1 =~ ^(flattop|serp)\ [0-9]+\ [0-9]+$ ]]; }
+# Missing, unreadable, more than one line, or not exactly that shape: reads as serp, with a
+# fourth word "invalid" so callers can say so loudly.
+state_read_local() {
+  local f=$CIQ_DIR/active-host l=""
+  if [[ -r $f ]] && (( $(grep -c '' "$f") <= 1 )); then l=$(head -n1 "$f"); fi
+  if state_valid "$l"; then echo "$l"; else echo "serp 0 0 invalid"; fi
+}
+state_write() { # host counter
+  local t; t=$(mktemp "$CIQ_DIR/.active-host.XXXXXX") || return 1
+  if echo "$1 $2 $(date +%s)" > "$t" && chmod 0644 "$t" && mv -f "$t" "$CIQ_DIR/active-host"; then return 0; fi
+  rm -f "$t"; return 1
+}
+# Unconditional: counter + 1. Prints the new line. (On a missing or invalid file the count
+# starts again at 1.)
+state_set() {
+  [[ $1 == flattop || $1 == serp ]] || return 2
+  local c; c=$(state_read_local | awk '{print $2}'); state_write "$1" $((c + 1)) && state_read_local
+}
+# Only if the counter still equals $2 (and the file is valid). Prints "set <line>" or
+# "skipped <line>". This is what keeps an older, held-back `off` from undoing a newer `on`.
+state_set_if() {
+  [[ $1 == flattop || $1 == serp ]] || return 2
+  local cur c; cur=$(state_read_local); c=$(awk '{print $2}' <<<"$cur")
+  if [[ $c == "$2" && $cur != *" invalid" ]]; then state_write "$1" $((c + 1)) && echo "set $(state_read_local)"
+  else echo "skipped $cur"; fi
+}
+
+# ---- heartbeats (files on serp; freshness = the file's age by serp's clock) -------------
+hb_put() { # host value
+  [[ $1 == flattop || $1 == serp ]] && [[ $2 == serving || $2 == draining || $2 == stopped ]] || return 2
+  echo "$2" > "$CIQ_DIR/.hb-$1.tmp" && mv -f "$CIQ_DIR/.hb-$1.tmp" "$CIQ_DIR/hb-$1"
+}
+hb_age() { local f=$CIQ_DIR/hb-$1 m; m=$(stat -c %Y "$f" 2>/dev/null) || { echo -1; return; }; echo $(( $(date +%s) - m )); }
+hb_get() { # host -> serving|draining|stopped|stale
+  local a; a=$(hb_age "$1")
+  if (( a >= 0 && a < CIQ_FRESH )); then head -n1 "$CIQ_DIR/hb-$1"; else echo stale; fi
+}
+
+# ---- flattop's off record: "counter flag" (flag 1 = serp's state still has to be set) ----
+# A record that exists but does not parse still counts as present (flattop stays off).
+offrec_get() {
+  local f=$CIQ_DIR/off-record l
+  [[ -e $f ]] || { echo none; return; }
+  l=$(head -n1 "$f" 2>/dev/null); [[ $l =~ ^[0-9]+\ [01]$ ]] && echo "$l" || echo "0 0"
+}
+offrec_write() { [[ $1 =~ ^[0-9]+$ && $2 =~ ^[01]$ ]] || return 2; echo "$1 $2" > "$CIQ_DIR/.off-record.tmp" && mv -f "$CIQ_DIR/.off-record.tmp" "$CIQ_DIR/off-record"; }
+offrec_clear() { rm -f "$CIQ_DIR/off-record"; }
+
+# ---- the runner on this host -------------------------------------------------------------
+unit_prop() { systemctl show "$CIQ_UNIT" -p "$1" --value 2>/dev/null; }      # replaced in the tests
+runner_state() { # serving | draining | stopped   (serving = running and not draining)
+  local a i d; a=$(unit_prop ActiveState); i=$(unit_prop InvocationID)
+  case $a in
+    active|reloading|refreshing)
+      d=$(cat "$CIQ_DIR/draining" 2>/dev/null)
+      if [[ -n $i && $i == "$d" ]]; then echo draining; else echo serving; fi;;
+    deactivating) echo draining;;
+    *) echo stopped;;   # inactive, failed, and activating (start check, start-up clean-up, the
+                        # 60 s wait before a restart after a crash): it is not fetching jobs
+  esac
+}
+runner_start() { systemctl start --no-block "$CIQ_UNIT"; }                   # replaced in the tests
+runner_drain() { # TERM to the main process only; mark the run ONLY if it was really signalled
+  local i; i=$(unit_prop InvocationID)
+  systemctl kill --kill-whom=main -s TERM "$CIQ_UNIT" && echo "$i" > "$CIQ_DIR/draining"
+}
+run_doctor() { "$CIQ_LIB/doctor" >/dev/null 2>&1 9>&-; }                           # replaced in the tests
+
+# ---- flattop's path to serp ---------------------------------------------------------------
+# As root on flattop: eric's key, 5 s to connect, 25 s in all, never a prompt. Replaced in the tests.
+remote() { sudo -n -u eric timeout 25 ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 "$CIQ_SERP_SSH" sudo -n "$CIQ_LIB/ciq" "$@" 9>&-; }
+cache_put() { echo "$1" > "$CIQ_DIR/.state-cache.tmp" && mv -f "$CIQ_DIR/.state-cache.tmp" "$CIQ_DIR/state-cache"; }
+cache_get() { local l; l=$(head -n1 "$CIQ_DIR/state-cache" 2>/dev/null); state_valid "$l" && echo "$l" || echo "serp 0 0 nocache"; }
+
+# ---- the two rules -------------------------------------------------------------------------
+# decide HOST STATE OFFREC(0|1) RUNNER HB_FLATTOP -> start | drain | wait | none
+# Phase 2b-2a rules only. Not here yet (2b-3, they need the metric writer's file): serp
+# starting to COVER for an absent flattop, and serp standing down for a flattop it cannot hear.
+decide() {
+  local host=$1 state=$2 off=$3 rs=$4 hbf=$5 active=0
+  if [[ $host == flattop ]]; then [[ $state == flattop && $off == 0 ]] && active=1
+  else [[ $state == serp ]] && active=1; fi
+  if (( active )); then
+    case $rs in stopped) echo start;; draining) echo wait;; *) echo none;; esac
+  elif [[ $host == flattop ]]; then
+    [[ $rs == serving ]] && echo drain || echo none          # Dave's CPU comes first
+  else
+    [[ $rs == serving && $hbf == serving ]] && echo drain || echo none   # only once flattop really serves
+  fi
+}
+# start_allowed HOST STATE OFFREC HB_FLATTOP  (the unit's ExecCondition; exit status)
+# serp's rule is deliberately wider than decide's: a serp runner that crashed while it was
+# legitimately carrying on may be restarted by systemd.
+start_allowed() {
+  if [[ $1 == flattop ]]; then [[ $2 == flattop && $3 == 0 ]]
+  else [[ $2 == serp || $4 != serving ]]; fi
+}
+
+# ---- one reconciler run ---------------------------------------------------------------------
+reconcile() {
+  local host line state off=0 offc flag rs act hbf=stale r
+  host=$(ciq_host)
+  if [[ $host == flattop ]]; then
+    if line=$(remote state-get 2>/dev/null) && state_valid "${line% invalid}"; then
+      # serp reads an invalid state as serp: so must flattop, also later from its cache
+      if [[ $line == *" invalid" ]]; then cache_put "serp 0 0"; else cache_put "$line"; fi
+    else line=$(cache_get); fi
+    state=${line%% *}
+    r=$(offrec_get)
+    if [[ $r != none ]]; then
+      off=1; read -r offc flag <<<"$r"
+      if [[ $flag == 1 ]] && r=$(remote state-set-if serp "$offc" 2>/dev/null) && [[ -n $r ]]; then
+        case $r in
+          "set "*)     read -r _ _ offc _ <<<"$r"; offrec_write "$offc" 0; cache_put "${r#set }"; state=serp
+                       ciq_log "held-back off: serp's state is now set (${r#set })";;
+          "skipped "*) offrec_write "$offc" 0
+                       ciq_log "held-back off NOT applied: the state was changed meanwhile (${r#skipped })";;
+        esac
+      fi
+    fi
+  else
+    line=$(state_read_local); state=${line%% *}
+    [[ $line == *" invalid" ]] && ciq_log "state file missing or invalid: reading it as serp"
+    hbf=$(hb_get flattop)
+  fi
+  rs=$(runner_state)
+  act=$(decide "$host" "$state" "$off" "$rs" "$hbf")
+  case $act in
+    start) if run_doctor; then ciq_log "starting the runner (state $state)"; runner_start || ciq_log "start failed"
+             # let the start settle (start check, clean-up), so the heartbeat below is the outcome
+             for _ in 1 2 3 4 5 6 7 8 9 10; do [[ $(unit_prop ActiveState) == activating ]] || break; sleep 1; done
+           else ciq_log "doctor FAILS on $host: not starting the runner"; fi;;
+    drain) ciq_log "draining the runner (state $state, off record $off, flattop heartbeat $hbf)"; runner_drain || ciq_log "drain signal failed";;
+  esac
+  rs=$(runner_state)
+  if [[ $host == flattop ]]; then remote hb-put flattop "$rs" >/dev/null 2>&1 || ciq_log "heartbeat not written: serp unreachable"
+  else hb_put serp "$rs"; fi
+  echo "$host state=$state off=$off action=$act runner=$rs"
+}

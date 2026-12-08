@@ -1,0 +1,20 @@
+#!/bin/bash
+# The parity check (design section 5): is this host able to run fleet CI jobs? Prints one
+# line per check; exits non-zero if any fails. A host that fails it does not START a runner.
+# Phase 2c extends the list (uv, the fireLake database role, Playwright's libraries).
+PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+set -u
+h=$(hostname -s); [[ $h == serpentii ]] && h=serp
+R=/var/lib/forgejo-runner; [[ $h == serp ]] && R=/data/forgejo-runner
+rc=0
+chk() { local n=$1; shift; if "$@" >/dev/null 2>&1; then echo "ok    $n"; else echo "FAIL  $n"; rc=1; fi; }
+for c in git docker psql shellcheck python3.14 jq forgejo-runner; do chk "command $c" command -v "$c"; done
+chk "docker answers" timeout 10 docker version --format '{{.Server.Version}}'
+chk "docker buildx" timeout 10 docker buildx version
+chk "private node 24" timeout 10 setpriv --reuid=forgejo-runner --regid=forgejo-runner --init-groups -- "$R/node24/bin/node" --version   # never as root; setpriv opens no PAM or logind session
+chk "runner config" test -r /etc/forgejo-runner/config.yaml
+chk "runner token (credential source)" test -s /var/lib/ci-queue/secrets/runner-token
+chk "unit drop-ins" test -r /etc/systemd/system/forgejo-runner.service.d/20-sandbox.conf
+chk "runner account" id forgejo-runner
+if [[ $h == serp ]]; then chk "job-reach rules loaded" nft list chain inet fleetci runner_out; fi
+exit $rc

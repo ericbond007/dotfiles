@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# ci-queue: which host runs fleet CI jobs (design section 6). Phase 2b-2a: status, off, on, doctor.
+# Runs as eric on flattop, serp or wanda; reaches the runner hosts with ssh and sudo.
+set -uo pipefail
+SERP=${CIQ_SERP_SSH:-serpentii}; FLAT=${CIQ_FLATTOP_SSH:-flattop}
+CIQ=/usr/local/lib/ci-queue/ciq
+me=$(hostname -s); [[ $me == serpentii ]] && me=serp
+H() { # H <flattop|serp> <ciq arguments…>
+  local h=$1 t; shift
+  if [[ $h == "$me" && $h == flattop && $FLAT == flattop ]] || [[ $h == "$me" && $h == serp && $SERP == serpentii ]]; then
+    # sudo drops the environment; hand the one override through (used to simulate serp being unreachable)
+    sudo -n ${CIQ_SERP_SSH:+"CIQ_SERP_SSH=$CIQ_SERP_SSH"} "$CIQ" "$@"
+  else
+    t=$FLAT; [[ $h == serp ]] && t=$SERP
+    timeout --foreground 150 ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 "$t" sudo -n "$CIQ" "$@"
+  fi
+}
+die() { echo "ci-queue: $*" >&2; exit 1; }
+
+cmd_status() {
+  local ff sf state hbf cache rc=0
+  ff=$(H flattop facts 2>/dev/null) || ff="unreachable=yes"
+  sf=$(H serp facts 2>/dev/null) || sf="unreachable=yes"
+  echo "== serp";    sed 's/^/  /' <<<"$sf"
+  echo "== flattop"; sed 's/^/  /' <<<"$ff"
+  state=$(sed -n 's/^state=//p' <<<"$sf"); hbf=$(sed -n 's/^hb_flattop=\([a-z]*\).*/\1/p' <<<"$sf")
+  echo "== summary"
+  [[ $sf == unreachable=yes ]] && { echo "  !! SERP UNREACHABLE: the recorded state cannot be read"; rc=1; }
+  [[ $ff == unreachable=yes ]] && { echo "  !! FLATTOP UNREACHABLE"; rc=1; }
+  [[ $state == *" invalid" ]] && { echo "  !! STATE FILE MISSING OR INVALID on serp: read as serp"; rc=1; }
+  [[ -n $state ]] && echo "  recorded active host: ${state%% *} (change ${state#* })"
+  grep -q '^offrec=none' <<<"$ff" || { [[ $ff == unreachable=yes ]] || echo "  flattop's off record: $(sed -n 's/^offrec=//p' <<<"$ff") (flattop is switched off until 'ci-queue on')"; }
+  [[ ${state%% *} == flattop ]] && ! grep -q '^offrec=none' <<<"$ff" && [[ $ff != unreachable=yes ]] && { echo "  !! MISMATCH: state says flattop but flattop holds an off record: nobody is active"; rc=1; }
+  grep -q '^runner=serving' <<<"$ff" && [[ ${state%% *} == serp ]] && { echo "  !! MISMATCH: flattop's runner is serving while the state is serp"; rc=1; }
+  grep -q '^runner=serving' <<<"$ff" && grep -q '^runner=serving' <<<"$sf" && { echo "  !! BOTH RUNNERS SERVING"; rc=1; }
+  grep -q '^doctor=FAIL' <<<"$sf"$'\n'"$ff" && { echo "  !! doctor fails on a host (ci-queue doctor)"; rc=1; }
+  grep -q '^timer=active' <<<"$sf" || { [[ $sf == unreachable=yes ]] || { echo "  !! serp's reconciler timer is not active"; rc=1; }; }
+  grep -q '^timer=active' <<<"$ff" || { [[ $ff == unreachable=yes ]] || { echo "  !! flattop's reconciler timer is not active"; rc=1; }; }
+  [[ $hbf == stale && ${state%% *} == flattop ]] && { echo "  !! flattop is the active host but its heartbeat is stale"; rc=1; }
+  cache=$(sed -n 's/^cache=//p' <<<"$ff")
+  [[ -n $cache && -n $state && ${cache%% *} != "${state%% *}" ]] && { echo "  !! flattop's cached state (${cache%% *}) differs from serp's (${state%% *}): flattop cannot reach serp, or a change is under a minute old"; rc=1; }
+  [[ $hbf == stale && ${state%% *} == serp && $ff != unreachable=yes ]] && { echo "  !! flattop's heartbeat is stale: it cannot reach serp and acts on its cache"; rc=1; }
+  grep -q '^runner=serving' <<<"$ff" || grep -q '^runner=serving' <<<"$sf" || { [[ $sf == unreachable=yes || $ff == unreachable=yes ]] || { echo "  !! NO RUNNER IS SERVING (if a switch is in progress, look again in 2 minutes)"; rc=1; }; }
+  (( rc == 0 )) && echo "  consistent"
+  return $rc
+}
+
+cmd_off() {
+  local line counter flag=0 rs src
+  line=$(H serp state-set serp 2>/dev/null); src=$?
+  if (( src == 0 )) && [[ -n $line ]]; then
+    counter=$(awk '{print $2}' <<<"$line"); echo "step 1: recorded: $line"
+  else
+    flag=1; counter=$(H flattop cache-get 2>/dev/null | awk '{print $2}')
+    if (( src == 255 || src == 124 )); then      # ssh could not connect, or timed out
+      echo "step 1: SERP UNREACHABLE. The state is NOT recorded on serp; flattop will record it when serp is back."
+    else
+      echo "step 1: serp answered but did NOT record the state (rc $src: lock busy, write failed, or its helper is broken). flattop switches off anyway and retries the write on serp every minute."
+    fi
+  fi
+  [[ ${counter:-} =~ ^[0-9]+$ ]] || counter=0
+  if ! H flattop offrec-write "$counter" "$flag"; then
+    echo "ci-queue: step 2 FAILED: flattop did not take its off record (unreachable, or its lock stayed busy), so its runner may still be SERVING." >&2
+    (( flag )) && die "nothing was changed anywhere (serp did not record the state either)"
+    die "the state is serp; flattop drains at its next reconcile, once it can reach serp. Run 'ci-queue off' on flattop to be sure."
+  fi
+  H flattop reconcile | sed 's/^/step 2: flattop: /'
+  rs=$(H flattop runner-state) || die "step 3 FAILED: flattop stopped answering"
+  [[ $rs == draining || $rs == stopped ]] || die "step 3 FAILED: flattop's runner is '$rs', not draining or stopped"
+  echo "step 3: flattop's runner is $rs"
+  if (( flag )); then echo "step 4: skipped (serp's state not recorded)"; else H serp reconcile | sed 's/^/step 4: serp: /'; fi
+  echo "step 5: the job flattop is finishing and its time left: not available yet (Phase 2b-2b)"
+}
+
+cmd_on() {
+  local line
+  H flattop runner-state >/dev/null 2>&1 || die "step 1: flattop cannot be reached. Nothing was changed."
+  H serp state-get >/dev/null 2>&1 || die "step 1: serp cannot be reached. Nothing was changed."
+  echo "step 1: both hosts reachable"
+  H flattop offrec-clear || die "step 2 FAILED: off record not cleared. Nothing else was changed."
+  echo "step 2: flattop's off record cleared"
+  line=$(H serp state-set flattop) && [[ -n $line ]] || die "step 3 FAILED: the off record is cleared but the state is unchanged. Run 'ci-queue on' again, or 'ci-queue off' to go back."
+  echo "step 3: recorded: $line"
+  H flattop reconcile | sed 's/^/step 4: flattop: /' || die "step 4 FAILED: flattop did not reconcile; its timer will within a minute"
+  echo "step 5: serp drains by itself once flattop's heartbeat says 'serving' (within about 2 minutes). Check with: ci-queue status"
+}
+
+cmd_doctor() {
+  local rc=0
+  for h in flattop serp; do echo "== $h"; H "$h" doctor | sed 's/^/  /' ; (( ${PIPESTATUS[0]} == 0 )) || rc=1; done
+  return $rc
+}
+
+case ${1:-} in
+  status) cmd_status;;
+  off) [[ ${2:-} == --now ]] && die "'off --now' arrives with Phase 2b-2b"; cmd_off;;
+  on) cmd_on;;
+  doctor) cmd_doctor;;
+  rerun) die "'rerun' arrives with Phase 2b-2b";;
+  *) echo "usage: ci-queue status | off | on | doctor" >&2; exit 2;;
+esac
