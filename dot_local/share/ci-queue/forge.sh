@@ -27,6 +27,14 @@ api_get() {
 # api_post PATH: prints the HTTP code (000 if the call itself failed). Replaced in the tests.
 api_post() { local c; c=$(_curl -o /dev/null -w '%{http_code}' -X POST "$FORGE_URL$1"); echo "${c:-000}"; }
 
+# api_send METHOD PATH JSON: prints the body, then the HTTP code on a last line of its own
+# (000 if the call itself failed). Replaced in the tests.
+api_send() {
+  local out
+  out=$(printf 'header = "Authorization: token %s"\n' "$FORGE_TOK" | curl -sS -m 30 -H 'Accept: application/json' -H 'Content-Type: application/json' -K - -X "$1" --data "$3" -w '\n%{http_code}' "$FORGE_URL$2" 2>/dev/null) || out=$'\n000'
+  printf '%s\n' "$out"
+}
+
 # ---- small pure helpers ---------------------------------------------------------------------
 iso_epoch() { [[ -n ${1:-} ]] && date -d "$1" +%s 2>/dev/null; }
 fmt_dur() { local s=$1; (( s < 0 )) && s=0; printf '%d:%02d\n' $((s / 60)) $((s % 60)); }
@@ -54,6 +62,15 @@ jobs_of() { # repo run -> job id, task id, status, how many jobs it needs, name
 run_status() { api_get "/repos/$1/actions/runs/$2" | jq -r '.status'; }
 run_facts() { # repo run -> trigger_event, prettyref, default branch, from the run itself (never from a list)
   api_get "/repos/$1/actions/runs/$2" | jq -r '[.trigger_event, .prettyref, .repository.default_branch] | map(. // "" | tostring | gsub("[\u0000-\u001f\u007f-\u009f]"; "?")) | join("\u001f")'
+}
+pr_facts() { # repo number -> state, merged, draft, head commit, base branch, mergeable
+  api_get "/repos/$1/pulls/$2" | jq -r '[.state, .merged, .draft, .head.sha, .base.ref, .mergeable] | map((if . == null then "" else tostring end) | gsub("[\u0000-\u001f\u007f-\u009f]"; "?")) | join("\u001f")'
+}
+# commit_checks REPO SHA: first line the combined state and the number of checks, then one
+# line per check: its state and its name. One page of at most 50 checks is read: the caller
+# treats 50 lines as "may be cut off".
+commit_checks() {
+  api_get "/repos/$1/commits/$2/status?limit=50" | jq -r '([.state, .total_count] | map((if . == null then "" else tostring end) | gsub("[\u0000-\u001f\u007f-\u009f]"; "?")) | join("\u001f")), ((.statuses // [])[] | [.status, .context] | map((if . == null then "" else tostring end) | gsub("[\u0000-\u001f\u007f-\u009f]"; "?")) | join("\u001f"))'
 }
 job_started() { # repo job -> epoch of its first step's start
   local j; j=$(api_get "/repos/$1/actions/jobs/$2") || return 1

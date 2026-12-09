@@ -68,6 +68,13 @@ t "…and answers while time is left" "ok" "$( ( unset -f api_get; . "$lib"; _cu
 fx "/repos/eric/a/actions/runs/26" '{"id":26,"status":"running","trigger_event":"push","prettyref":"master","repository":{"default_branch":"master"}}'
 t "run_status" "running" "$(run_status eric/a 26)"
 t "run_facts: trigger, ref, default branch of one run" "push${S}master${S}master" "$(run_facts eric/a 26)"
+fx "/repos/eric/a/pulls/7" '{"state":"open","merged":false,"draft":false,"mergeable":true,"head":{"sha":"1111111111111111111111111111111111111111"},"base":{"ref":"master"}}'
+t "pr_facts: state, merged, draft, head, base, mergeable (false stays 'false')" "open${S}false${S}false${S}1111111111111111111111111111111111111111${S}master${S}true" "$(pr_facts eric/a 7)"
+t "pr_facts of an unreadable pull request fails" "1" "$(pr_facts eric/a 99 >/dev/null 2>&1; echo $?)"
+fx "/repos/eric/a/commits/1111111111111111111111111111111111111111/status?limit=50" '{"state":"success","total_count":2,"statuses":[{"status":"success","context":"ci / check (pull_request)"},{"status":"success","context":"lint\u001b[31m"}]}'
+t "commit_checks: the combined line, then one line per check, names cleaned" "success${S}2|success${S}ci / check (pull_request)|success${S}lint?[31m" "$(commit_checks eric/a 1111111111111111111111111111111111111111 | paste -sd'|')"
+fx "/repos/eric/a/commits/2222222222222222222222222222222222222222/status?limit=50" '{"state":"","total_count":0,"statuses":null}'
+t "commit_checks with no check at all" "${S}0" "$(commit_checks eric/a 2222222222222222222222222222222222222222)"
 t "run_facts of an unreadable run fails" "1" "$(run_facts eric/a 999 >/dev/null 2>&1; echo $?)"
 t "run_status of an unreadable run fails" "1" "$(run_status eric/a 999 >/dev/null 2>&1; echo $?)"
 fx "/repos/eric/a/actions/jobs/32" '{"id":32,"status":"running","task_id":31,"steps":[{"number":0,"status":"success","started":"2026-12-08T16:36:44-05:00","stopped":"2026-12-08T16:36:44-05:00"},{"number":1,"status":"running","started":"2026-12-08T16:36:44-05:00","stopped":null}]}'

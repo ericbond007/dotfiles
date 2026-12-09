@@ -16,11 +16,12 @@ fx() { printf '%s\n' "$2" > "$FX/$(key "$1")"; }
 api_get() { local f; f=$FX/$(key "$1"); [[ -r $f ]] && cat "$f"; }
 forge_init() { FORGE_TOK=x; }
 sleep() { :; }
-POSTS=$W/posts; POSTCODE=204; AFTER=cancelled; AFTERJOBS=""
+POSTS=$W/posts; POSTCODE=204; AFTER=cancelled; AFTERJOBS=""; CANCEL_TAKES=0; SENDCODE=200; SENDBODY='{}'
+api_send() { echo "$1 $2 $3" >> "$POSTS"; [[ $SENDCODE == 200 && -n ${ONMERGE:-} ]] && eval "$ONMERGE"; printf '%s\n%s\n' "$SENDBODY" "$SENDCODE"; }
 # a cancel changes what Forgejo then answers for the run (and, if set, for its job list)
 api_post() {
   echo "$1" >> "$POSTS"
-  if [[ $1 == */cancel && $POSTCODE == 204 ]]; then
+  if [[ $1 == */cancel ]] && [[ $POSTCODE == 204 || $CANCEL_TAKES == 1 ]]; then
     fx "/repos/eric/a/actions/runs/50" "{\"id\":50,\"status\":\"$AFTER\",$RUNFACTS}"
     [[ -n $AFTERJOBS ]] && fx "/repos/eric/a/actions/runs/50/jobs" "$AFTERJOBS"
   fi
@@ -80,7 +81,12 @@ world workflow_dispatch master
 world pull_request '#12'; POSTCODE=403
 out=$( cmd_off_now 2>&1 ); rc=$?
 t "now: a refused cancel: rc 1, nothing re-run" "1 $CANCEL" "$rc $(posts)"
-t "now: …and names the code" "1" "$(grep -c 'FAILED (HTTP 403)' <<<"$out")"
+t "now: …and names the code, what the run reads, and what to do if it ends cancelled after all" "1" "$(grep -c "FAILED (HTTP 403); the run reads 'running'; if it ends cancelled: ci-queue rerun eric/a 50" <<<"$out")"
+world pull_request '#12'; POSTCODE=000; CANCEL_TAKES=1; AFTERJOBS='[{"id":60,"name":"unit tests","status":"cancelled","task_id":13}]'
+out=$( cmd_off_now 2>&1 ); rc=$?
+t "now: a cancel with no answer that took effect anyway: the run is re-run" "0 $CANCEL /repos/eric/a/actions/jobs/60/rerun" "$rc $(posts)"
+t "now: …and it says the call had no clear answer" "1" "$(grep -c "answered HTTP 000, but the run reads 'cancelled'" <<<"$out")"
+CANCEL_TAKES=0
 POSTCODE=204
 
 world pull_request '#12'; AFTER=running; AFTERJOBS=""
@@ -138,8 +144,7 @@ world pull_request '#12'
 fx "/repos/eric/a/actions/runs/50/jobs" '[{"id":60,"name":"unit tests","status":"running","task_id":31}]'
 t "step 5: no job of flattop's while it still drains is NOT 'holds no job'" "0 1" "$(off_step5 | grep -c 'holds no job') $(off_step5 | grep -c 'still draining')"
 t "step 5: no job and the runner stopped" "1" "$( (FLAT_RS=stopped; off_step5) | grep -c 'flattop holds no job')"
-t "on serp the token is never read" "1" "$( (me=serp; forge_init() { echo READ >> "$W/tokread"; }; off_step5; cat "$W/tokread" 2>/dev/null) | grep -c 'not read on serp')"
-t "…really never" "no" "$([[ -e $W/tokread ]] && echo yes || echo no)"
+t "on serp the token is read as on any host (serp has the service account since 2026-12-09)" "yes 0" "$( (me=serp; forge_init() { echo READ >> "$W/tokread"; FORGE_TOK=x; }; off_step5 | grep -c 'not read on serp' > "$W/n"); echo "$([[ -e $W/tokread ]] && echo yes || echo no) $(cat "$W/n")")"
 
 # --- the job section of status
 world pull_request '#12'
@@ -154,5 +159,90 @@ t "rerun: a run that is running is refused" "1 1 " "$( (cmd_rerun eric/a 50) >/d
 fx "/repos/eric/a/actions/runs/50" '{"id":50,"status":"failure"}'; fx "/repos/eric/a/actions/runs/50/jobs" '[{"id":60,"name":"a","status":"failure","task_id":13},{"id":61,"name":"b","status":"success","task_id":31}]'
 out=$( cmd_rerun eric/a 50 2>&1 ); rc=$?
 t "rerun: a failed run: its failed job is re-run" "0 /repos/eric/a/actions/jobs/60/rerun" "$rc $(posts)"
+
+# --- checks and merge
+SHA=1111111111111111111111111111111111111111
+pr() { fx "/repos/eric/a/pulls/7" "{\"state\":\"$1\",\"merged\":$2,\"draft\":$3,\"mergeable\":true,\"head\":{\"sha\":\"$SHA\"},\"base\":{\"ref\":\"master\"}}"; }
+chk() { fx "/repos/eric/a/commits/$SHA/status?limit=50" "$1"; }
+GREEN='{"state":"success","total_count":2,"statuses":[{"status":"success","context":"ci / check (pull_request)"},{"status":"success","context":"ci / lint (pull_request)"}]}'
+mworld() { rm -rf "$FX"; mkdir -p "$FX"; : > "$POSTS"; pr open false false; chk "$GREEN"; SENDCODE=200; SENDBODY='{}'; ONMERGE=""; }
+mworld; out=$( cmd_checks eric/a 7 2>&1 ); rc=$?
+t "checks: green is exit 0 and lists each check" "0 2" "$rc $(grep -c '^  success  ci / ' <<<"$out")"
+mworld; out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: green: one merge call, pinned to the commit that was checked" "0 POST /repos/eric/a/pulls/7/merge {\"Do\":\"merge\",\"head_commit_id\":\"$SHA\"}" "$rc $(posts)"
+t "merge: …and says what it merged" "1" "$(grep -c "^merged: eric/a pull request 7 at 1111111111 into master (merge)" <<<"$out")"
+mworld; ( cmd_merge eric/a 7 squash >/dev/null 2>&1 ); t "merge: the style is passed on" "1" "$(grep -c '"Do":"squash"' "$POSTS")"
+mworld; chk '{"state":"failure","total_count":2,"statuses":[{"status":"success","context":"a"},{"status":"failure","context":"b"}]}'
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: a failed check: nothing is sent, rc 1" "1 " "$rc $(posts)"
+t "merge: …and it says so" "1" "$(grep -c "merge: a check of 1111111111 failed. Nothing was merged." <<<"$out")"
+t "checks: a failed check is exit 1" "1" "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?)"
+mworld; chk '{"state":"pending","total_count":1,"statuses":[{"status":"pending","context":"a"}]}'
+t "merge: a pending check: nothing is sent" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+t "checks: pending is exit 2" "2" "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?)"
+mworld; chk '{"state":"","total_count":0,"statuses":null}'
+t "merge: no check at all is not green" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+t "checks: no check at all is exit 2" "2" "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?)"
+mworld; chk '{"state":"success","total_count":0,"statuses":[]}'
+t "merge: a combined 'success' with no check behind it is not green" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; chk '{"state":"success","total_count":2,"statuses":[{"status":"success","context":"a"},{"status":"failure","context":"b"}]}'
+t "merge: a combined 'success' with a failed check inside is not green" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; rm -f "$FX/$(key "/repos/eric/a/commits/$SHA/status?limit=50")"
+t "merge: checks unreadable: nothing is sent" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+t "checks: unreadable is exit 3" "3" "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?)"
+mworld; pr closed false false; t "merge: a closed pull request" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; pr open true false;   t "merge: an already merged pull request" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; pr open false true;   t "merge: a draft" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; rm -f "$FX/$(key /repos/eric/a/pulls/7)"; t "merge: an unreadable pull request" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; t "merge: a bad style is refused before anything is read" "1 " "$( (cmd_merge eric/a 7 force) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; t "merge: a bad repository name is refused" "1 " "$( (cmd_merge 'eric/a b' 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; SENDCODE=405; SENDBODY='{"message":"not allowed to merge [reason: Not all required status checks successful]"}'
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: Forgejo's refusal: rc 1 and its reason shown" "1 1" "$rc $(grep -c 'Forgejo refused (HTTP 405): not allowed to merge' <<<"$out")"
+mworld; SENDCODE=409; SENDBODY='{"message":"head out of date"}'
+t "merge: the head moved after the check (409): rc 1" "1" "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?)"
+mworld; SENDCODE=000; SENDBODY=''
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: no answer and the pull request still open: 'NOT known', never 'Nothing was merged'" "1 1 0" "$rc $(grep -c 'answered HTTP 000 and pull request 7 still reads not merged after 30 s: whether it was merged is NOT known' <<<"$out") $(grep -c 'Nothing was merged' <<<"$out")"
+mworld; SENDCODE=504; SENDBODY=''
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: a 504 from the proxy and the pull request still open: 'NOT known' too" "1 1 0" "$rc $(grep -c 'answered HTTP 504 .* NOT known' <<<"$out") $(grep -c 'Nothing was merged' <<<"$out")"
+mworld; : > "$W/n"; api_send() { echo "$1 $2 $3" >> "$POSTS"; printf '\n504\n'; }
+api_get() { local f; f=$FX/$(key "$1"); if [[ $1 == */pulls/7 ]]; then echo x >> "$W/n"; (( $(grep -c . "$W/n") >= 4 )) && pr closed true false; fi; [[ -r $f ]] && cat "$f"; }
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: a 504, and the pull request reads merged a few seconds later: reported as merged" "0 1" "$rc $(grep -c '^merged: ' <<<"$out")"
+api_get() { local f; f=$FX/$(key "$1"); [[ -r $f ]] && cat "$f"; }
+api_send() { echo "$1 $2 $3" >> "$POSTS"; [[ $SENDCODE == 200 && -n ${ONMERGE:-} ]] && eval "$ONMERGE"; printf '%s\n%s\n' "$SENDBODY" "$SENDCODE"; }
+mworld; SENDCODE=405; SENDBODY='{"message":"no"}'; : > "$W/n"
+api_get() { local f; f=$FX/$(key "$1"); [[ $1 == */pulls/7 ]] && echo x >> "$W/n"; [[ -r $f ]] && cat "$f"; }
+( cmd_merge eric/a 7 >/dev/null 2>&1 ); t "merge: a 4xx refusal is read once more, not ten times" "2" "$(grep -c . "$W/n")"
+api_get() { local f; f=$FX/$(key "$1"); [[ -r $f ]] && cat "$f"; }
+mworld; SENDCODE=000; SENDBODY=''; api_send() { echo "$1 $2 $3" >> "$POSTS"; pr closed true false; printf '\n000\n'; }
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: no answer but the pull request reads merged: reported as merged" "0 1" "$rc $(grep -c '^merged: ' <<<"$out")"
+
+mworld; chk '{"state":"warning","total_count":1,"statuses":[{"status":"warning","context":"a"}]}'
+t "checks: a state that is neither success nor pending is exit 1, not 'still running'" "1" "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?)"
+mworld; chk '{"state":"failure","total_count":1,"statuses":[{"status":"success","context":"a"}]}'
+t "merge: a combined 'failure' over checks that read success is not green" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; fx "/repos/eric/a/pulls/7" '{"state":"open","merged":false,"draft":false,"mergeable":true,"head":{"sha":null},"base":{"ref":"master"}}'
+t "merge: a pull request whose head cannot be read: nothing is sent, rc 1" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; api_send() { echo "$1 $2 $3" >> "$POSTS"; fx "/repos/eric/a/pulls/7" '{"state":"closed","merged":true,"draft":false,"mergeable":true,"head":{"sha":"2222222222222222222222222222222222222222"},"base":{"ref":"master"}}'; printf '\n000\n'; }
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: no answer, and the pull request reads merged at ANOTHER head: not reported as merged" "1 0" "$rc $(grep -c '^merged: ' <<<"$out")"
+mworld; api_send() { echo "$1 $2 $3" >> "$POSTS"; fx "/repos/eric/a/pulls/7" 'not json'; printf '\n000\n'; }
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: no answer, and the pull request cannot be read again: 'NOT known', never 'Nothing was merged'" "1 1 0" "$rc $(grep -c 'whether it was merged is NOT known' <<<"$out") $(grep -c 'Nothing was merged' <<<"$out")"
+mworld; chk '{"state":"success","total_count":2,"statuses":[{"status":"success","context":"ci / check (pull_request)"},{"status":"skipped","context":"ci / deploy (pull_request)"}]}'
+t "checks: a skipped job beside a green one is green" "0" "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?)"
+mworld; chk '{"state":"success","total_count":1,"statuses":[{"status":"skipped","context":"a"}]}'
+t "checks: only skipped checks are not green" "1" "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?)"
+mworld; chk "$(jq -cn '{state:"success", total_count:50, statuses:[range(0;50) | {status:"success", context:"c\(.)"}]}')"
+t "checks: 50 checks or more may be cut off: exit 3, and merge sends nothing" "3 1 " "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?) $( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; chk "$(jq -cn '{state:"success", total_count:49, statuses:[range(0;49) | {status:"success", context:"c\(.)"}]}')"
+t "checks: 49 checks are all read: green" "0" "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?)"
+t "checks: bad arguments are exit 3 (not 1, which means a failed check)" "3" "$( (cmd_checks eric/a) >/dev/null 2>&1; echo $?)"
+mworld; chk '{"state":"","total_count":0,"statuses":null}'
+t "checks: with no check, no empty line is printed" "1" "$( (cmd_checks eric/a 7) 2>/dev/null | grep -c '')"
 
 echo "passed $pass, failed $fail"; (( fail == 0 ))

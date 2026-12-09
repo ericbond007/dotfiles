@@ -6,6 +6,8 @@ alias reload='source ~/.config/fish/config.fish'
 set -gx VISUAL nvim
 set -gx EDITOR nvim
 fnm env --use-on-cd | source
+# ~/.local/bin holds ci-queue and fj-hal. Last on PATH: it also holds old copies of system commands on some hosts.
+fish_add_path --append --path $HOME/.local/bin
 
 # 1Password Service Account — sourced from file, not hardcoded
 if test -r /etc/op-service-account-token

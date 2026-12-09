@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# fj-hal <fj arguments…>: runs fj as the sessions' account without a stored login (design
+# change 40). The token is read from 1Password for this one call, handed to fj on standard
+# input, and kept only in a key file in the user's tmpfs runtime directory, which is
+# removed when fj ends. The user's real fj key file is never written.
+# To MERGE a pull request use `ci-queue merge`, not this: fj does not look at the checks.
+set -uo pipefail
+REF=${FORGE_REF:-op://vault.ericbond.net/Forgejo sessions hal/token}
+FJHOST=${FJ_HAL_HOST:-git.ericbond.net}
+say() { echo "fj-hal: $*" >&2; }
+command -v fj >/dev/null || { say "fj is not installed on this host"; exit 127; }
+# refuse `pr merge`: the first two words that are neither options nor the value of one
+w=(); skip=0
+for a in "$@"; do
+  if (( skip )); then skip=0; continue; fi
+  case $a in
+    -H|--host|-C|--cwd|--style|-R|--remote) skip=1;;
+    -*) ;;
+    *) w+=("$a"); (( ${#w[@]} == 2 )) && break;;
+  esac
+done
+if [[ ${w[0]:-} == pr && ${w[1]:-} == merge ]]; then say "refused: merge with 'ci-queue merge <owner/repo> <number>' (it checks the pull request's checks first)"; exit 2; fi
+FJ_FALLBACK_HOST=https://$FJHOST/; export FJ_FALLBACK_HOST   # no host given and no repository here: the fleet's Forgejo, not codeberg.org
+base=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+[[ -d $base && $(findmnt -no FSTYPE -T "$base" 2>/dev/null) == tmpfs ]] || { say "no tmpfs runtime directory ($base)"; exit 1; }
+# a directory an earlier call could not clean up (it was ended by a signal that cannot be caught)
+find "$base" -maxdepth 1 -name 'fj-hal.??????' -type d -user "$(id -u)" -mmin +10 -exec find {} -depth -delete \; 2>/dev/null
+d=$(mktemp -d "$base/fj-hal.XXXXXX") || { say "no temporary directory"; exit 1; }
+cleanup() { [[ $d == "$base"/fj-hal.?????? ]] && find "$d" -depth -delete 2>/dev/null; }   # also whatever else fj wrote there
+trap cleanup EXIT
+mkdir -m 700 "$d/forgejo-cli" || exit 1
+real=${XDG_DATA_HOME:-$HOME/.local/share}/forgejo-cli/keys.json
+# the user's aliases and default, without any stored host login
+if [[ -r $real ]]; then (umask 077; jq '.hosts = {}' "$real" > "$d/forgejo-cli/keys.json") || { say "the key file could not be prepared"; exit 1; }; fi
+tok=$(timeout 30 op read "$REF" </dev/null 2>/dev/null | tr -d '\n')
+[[ $tok =~ ^[0-9a-f]{40}$ ]] || { say "the sessions' token could not be read from 1Password"; exit 1; }
+if ! printf '%s\n' "$tok" | (umask 077; cd / && XDG_DATA_HOME=$d timeout 30 fj -H "$FJHOST" auth add-token >/dev/null 2>&1); then
+  unset tok; say "fj did not take the token"; exit 1
+fi
+unset tok
+XDG_DATA_HOME=$d fj "$@"

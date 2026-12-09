@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ci-queue: which host runs fleet CI jobs, and what they are running (design section 6).
-# status, off, off --now, on, rerun, doctor. Runs as eric on flattop, serp or wanda; reaches
+# status, off, off --now, on, rerun, checks, merge, doctor. Runs as eric on flattop, serp or wanda; reaches
 # the runner hosts with ssh and sudo, and Forgejo's API as the sessions' account (forge.sh).
 set -uo pipefail
 SERP=${CIQ_SERP_SSH:-serpentii}; FLAT=${CIQ_FLATTOP_SSH:-flattop}
@@ -25,7 +25,6 @@ SHARE=${CIQ_SHARE:-$HOME/.local/share/ci-queue}
 FORGE_OK=0; FORGE_WHY=""; T_OK=1; OFF_FLAG=0
 forge_token() {
   declare -F forge_init >/dev/null || { FORGE_WHY="$SHARE/forge.sh is missing"; return 1; }
-  [[ $me == serp ]] && { FORGE_WHY="the sessions' token is not read on serp (1Password asks for authorization on its desktop there; Phase 2b-2b part 2)"; return 1; }
   forge_init || { FORGE_WHY="the sessions' token could not be read from 1Password on this host"; return 1; }
 }
 forge_up() { # token, plus the task ids each host's runner has taken (read fresh)
@@ -146,7 +145,7 @@ cmd_off() {
 # serp's runner is serving (otherwise nobody would take the re-run) and flattop's job can
 # be identified. A run that tests a push to the default branch is not cancelled.
 cmd_off_now() {
-  local rows r repo run jid tid st jn wf host created trig ref def code s cur all facts rc=0 seen=" " sr="" pre="off --now: flattop is switched off, but nothing was cancelled"
+  local rows r repo run jid tid st jn wf host created trig ref def code s cur all facts tries rc=0 seen=" " sr="" pre="off --now: flattop is switched off, but nothing was cancelled"
   unset FORGE_DEADLINE
   (( OFF_FLAG )) && die "$pre: serp did not record the state, so no runner would take a re-run. Once 'ci-queue status' shows serp serving, run 'ci-queue off --now' again."
   forge_token || die "$pre: $FORGE_WHY"          # asked first: a refusal that needs no waiting comes at once
@@ -176,13 +175,17 @@ cmd_off_now() {
     [[ -n $(awk -F"$SEP" -v j="$jid" -v t="$tid" '$1 == j && $2 == t && $3 == "running"' <<<"$cur") ]] ||
       { echo "now: $repo run $run: flattop's job is no longer running: nothing cancelled"; continue; }
     code=$(api_post "/repos/$repo/actions/runs/$run/cancel")
-    [[ $code == 204 ]] || { echo "now: the cancel of $repo run $run FAILED (HTTP $code)"; rc=1; continue; }
+    tries=45; [[ $code == 204 ]] || tries=5      # no clear answer: the cancel may still have taken effect, so look
     s=unreadable                      # 204 is also the answer for a finished run: read the status
-    for _ in $(seq 1 45); do
+    for _ in $(seq 1 "$tries"); do
       s=$(run_status "$repo" "$run") || s=unreadable
       [[ $s == running || $s == waiting || $s == unreadable ]] || break
       sleep 2
     done
+    if [[ $code != 204 && $s != cancelled ]]; then
+      echo "now: the cancel of $repo run $run FAILED (HTTP $code); the run reads '$s'$([[ $s == success || $s == failure ]] || echo "; if it ends cancelled: ci-queue rerun $repo $run")"; rc=1; continue
+    fi
+    [[ $code == 204 ]] || echo "now: the cancel of $repo run $run answered HTTP $code, but the run reads 'cancelled'"
     if [[ $s != cancelled ]]; then
       echo "now: $repo run $run reads '$s' after the cancel: not re-run$([[ $s == success ]] || echo "; if it ends cancelled: ci-queue rerun $repo $run")"; [[ $s == success ]] || rc=1; continue
     fi
@@ -222,6 +225,77 @@ cmd_doctor() {
   return $rc
 }
 
+# checks: the state of a pull request's head commit. Exit 0 all green, 1 something failed,
+# 2 still pending or no check yet, 3 could not be read. Green: the combined state reads
+# success, at least one check reads success and none reads anything but success or skipped.
+# A state this does not know counts as failed. merge goes ahead on 0 only. Sets PR_SHA, PR_BASE.
+pr_checks() { # repo number
+  local repo=$1 pr=$2 facts state merged draft mergeable checks cstate ccount rows
+  facts=$(pr_facts "$repo" "$pr") || { echo "pull request $pr of $repo could not be read" >&2; return 3; }
+  IFS="$SEP" read -r state merged draft PR_SHA PR_BASE mergeable <<<"$facts"
+  PR_STATE="$state merged=$merged draft=$draft"
+  [[ $PR_SHA =~ ^[0-9a-f]{40,64}$ ]] || { echo "the head commit of pull request $pr could not be read" >&2; return 3; }
+  checks=$(commit_checks "$repo" "$PR_SHA") || { echo "the checks of ${PR_SHA:0:10} could not be read" >&2; return 3; }
+  IFS="$SEP" read -r cstate ccount <<<"$(head -n1 <<<"$checks")"
+  echo "pull request $pr of $repo ($state): head ${PR_SHA:0:10}, checks '$cstate' ($ccount)"
+  [[ $ccount =~ ^[1-9][0-9]*$ ]] && tail -n +2 <<<"$checks" | sed "s/$SEP/  /; s/^/  /"
+  [[ $ccount =~ ^[1-9][0-9]*$ ]] || return 2                   # no check at all is not green
+  rows=$(tail -n +2 <<<"$checks")
+  (( $(grep -c . <<<"$rows") < 50 )) || { echo "${PR_SHA:0:10} has 50 checks or more: not all of them could be read" >&2; return 3; }
+  # green: the combined state reads success, every check reads success or skipped, at least one reads success
+  if [[ $cstate == success ]] && grep -q "^success$SEP" <<<"$rows" && ! grep -qvE "^(success|skipped)$SEP" <<<"$rows"; then return 0; fi
+  # still running: the combined state, and every check that is not green, read pending
+  if [[ $cstate == pending ]] && ! grep -qvE "^(success|skipped|pending)$SEP" <<<"$rows"; then return 2; fi
+  return 1                                                     # failed, or a state that is neither success nor pending
+}
+PRARGS='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+cmd_checks() {
+  [[ ${1:-} =~ $PRARGS && ${2:-} =~ ^[0-9]+$ ]] || { echo "ci-queue: usage: ci-queue checks <owner/repo> <pull request number>" >&2; return 3; }
+  forge_token || { echo "ci-queue: checks: $FORGE_WHY" >&2; return 3; }
+  pr_checks "$1" "$2"
+}
+# merge: merges a pull request only if every check of its head commit reads success, and
+# pins the merge to that commit, so a push that lands in between makes Forgejo refuse.
+# Sessions merge with this and nothing else (the fleet rule): `fj pr merge` does not look
+# at the checks, and Forgejo's own protection is a second barrier, not the first.
+cmd_merge() {
+  local repo=${1:-} pr=${2:-} style=${3:-merge} rc out code msg facts m h i tries
+  [[ $repo =~ $PRARGS && $pr =~ ^[0-9]+$ && $style =~ ^(merge|rebase|rebase-merge|squash|fast-forward-only)$ ]] ||
+    die "usage: ci-queue merge <owner/repo> <pull request number> [merge|rebase|rebase-merge|squash|fast-forward-only]"
+  forge_token || die "merge: $FORGE_WHY. Nothing was merged."
+  pr_checks "$repo" "$pr"; rc=$?
+  case $rc in
+    0) ;;
+    1) die "merge: a check of ${PR_SHA:0:10} failed. Nothing was merged.";;
+    2) die "merge: the checks of ${PR_SHA:0:10} are not all finished (or there is none). Nothing was merged; look again with: ci-queue checks $repo $pr";;
+    *) die "merge: the pull request or its checks could not be read. Nothing was merged.";;
+  esac
+  [[ $PR_STATE == "open merged=false draft=false" ]] || die "merge: pull request $pr is '$PR_STATE', not an open, unmerged, non-draft pull request. Nothing was merged."
+  out=$(api_send POST "/repos/$repo/pulls/$pr/merge" "$(jq -cn --arg d "$style" --arg h "$PR_SHA" '{Do: $d, head_commit_id: $h}')")
+  code=${out##*$'\n'}
+  if [[ $code != 200 ]]; then
+    # A 4xx is Forgejo's refusal. No answer, or a 5xx from Forgejo or the proxy in front of
+    # it, says nothing: the merge may still be finishing. Then look for half a minute.
+    tries=1; [[ $code == 000 || $code == 5?? ]] && tries=10
+    for (( i = 1; i <= tries; i++ )); do
+      facts=$(pr_facts "$repo" "$pr") ||
+        die "merge: the merge call answered HTTP $code and pull request $pr could not be read again: whether it was merged is NOT known. Look with 'ci-queue checks $repo $pr' before trying again."
+      IFS="$SEP" read -r _ m _ h _ _ <<<"$facts"
+      [[ $m == true ]] && break
+      (( i < tries )) && sleep 3
+    done
+    if [[ $m == true && $h != "$PR_SHA" ]]; then
+      die "merge: pull request $pr reads merged, but at ${h:0:10}, not at the checked ${PR_SHA:0:10}. Tell Dave."
+    elif [[ $m != true ]]; then
+      (( tries > 1 )) && die "merge: the merge call answered HTTP $code and pull request $pr still reads not merged after 30 s: whether it was merged is NOT known. Look with 'ci-queue checks $repo $pr' before trying again."
+      msg=$(jq -r '.message // empty' <<<"${out%$'\n'*}" 2>/dev/null | tr -d '\000-\037\177' | cut -c1-300)
+      die "merge: Forgejo refused (HTTP $code): ${msg:-no reason given}. Nothing was merged."
+    fi
+    echo "merge: the call answered HTTP $code, but the pull request reads merged"
+  fi
+  echo "merged: $repo pull request $pr at ${PR_SHA:0:10} into $PR_BASE ($style). A push run on $PR_BASE, if the repository has one, tests the result."
+}
+
 [[ ${CIQ_SOURCE_ONLY:-0} == 1 ]] && return 0 2>/dev/null    # the tests source this file for its functions
 case ${1:-} in
   status) cmd_status;;
@@ -229,5 +303,7 @@ case ${1:-} in
   on) cmd_on;;
   doctor) cmd_doctor;;
   rerun) cmd_rerun "${2:-}" "${3:-}";;
-  *) echo "usage: ci-queue status | off [--now] | on | rerun <owner/repo> <run id> | doctor" >&2; exit 2;;
+  checks) cmd_checks "${2:-}" "${3:-}";;
+  merge) (( $# <= 4 )) || die "usage: ci-queue merge <owner/repo> <pull request number> [style]"; cmd_merge "${2:-}" "${3:-}" ${4:+"$4"};;
+  *) echo "usage: ci-queue status | off [--now] | on | rerun <owner/repo> <run id> | checks <owner/repo> <pr> | merge <owner/repo> <pr> [style] | doctor" >&2; exit 2;;
 esac
