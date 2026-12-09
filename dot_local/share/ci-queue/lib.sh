@@ -116,10 +116,59 @@ remote() { sudo -n -u eric timeout 25 ssh -n -o BatchMode=yes -o ConnectTimeout=
 cache_put() { echo "$1" > "$CIQ_DIR/.state-cache.tmp" && mv -f "$CIQ_DIR/.state-cache.tmp" "$CIQ_DIR/state-cache"; }
 cache_get() { local l; l=$(head -n1 "$CIQ_DIR/state-cache" 2>/dev/null); state_valid "$l" && echo "$l" || echo "serp 0 0 nocache"; }
 
+# ---- serp and an absent flattop (design section 6: D12 and rule (ii)) ----------------------
+CIQ_COVER_AFTER=${CIQ_COVER_AFTER:-900}          # D12: absent and offline this long before serp covers
+CIQ_STANDDOWN_AFTER=${CIQ_STANDDOWN_AFTER:-300}  # rule (ii): flattop's runner listed this long before serp stands down
+CIQ_VIEW_FRESH=${CIQ_VIEW_FRESH:-180}            # an older view file says nothing
+
+# Times from the future (serp's clock stepped back) are never believed: they read as no view
+# and as a count that starts again.
+# view_flattop: "status for_seconds up_for_seconds" of flattop's runner as Forgejo lists it,
+# from the writer's view file; "unknown 0 0" when the file is missing, stale or malformed.
+view_flattop() {
+  local f=$CIQ_DIR/forgejo-view now w st since up
+  now=$(date +%s)
+  w=$(awk '$1 == "written" { print $2; exit }' "$f" 2>/dev/null)
+  [[ $w =~ ^[0-9]+$ ]] && (( w <= now && now - w < CIQ_VIEW_FRESH )) || { echo "unknown 0 0"; return; }
+  read -r st since up < <(awk '$1 == "flattop" { print $2, $3, $4; exit }' "$f" 2>/dev/null) || true
+  [[ ${st:-} =~ ^(offline|idle|active)$ && ${since:-} =~ ^[0-9]+$ && ${up:-} =~ ^[0-9]+$ ]] && (( since <= now && up <= now )) || { echo "unknown 0 0"; return; }
+  echo "$st $(( now - since )) $(( up > 0 ? now - up : 0 ))"
+}
+
+# absent_track HB_FLATTOP: seconds flattop's heartbeat has said neither serving nor draining,
+# counted only while this reconciler has been watching without a break of CIQ_FRESH seconds
+# (so serp booting after an outage of its own starts the count again).
+absent_track() {
+  local f=$CIQ_DIR/flattop-absent now since last
+  now=$(date +%s)
+  if [[ $1 == serving || $1 == draining ]]; then rm -f "$f"; echo 0; return; fi
+  [[ -r $f ]] && read -r since last < "$f" || true
+  [[ ${since:-} =~ ^[0-9]+$ && ${last:-} =~ ^[0-9]+$ ]] && (( since <= now && last <= now && now - last < CIQ_FRESH )) || since=$now
+  echo "$since $now" > "$f.tmp" && mv -f "$f.tmp" "$f"
+  echo $(( now - since ))
+}
+
+# decide_inactive_serp RUNNER HB_FLATTOP FJ FJ_FOR FJ_UP_FOR ABSENT_FOR -> drain | start | none
+# serp is NOT the recorded host. (i) and (ii): when it stands down. Cover: when it starts.
+decide_inactive_serp() {
+  local rs=$1 hbf=$2 fj=$3 fjfor=$4 upfor=$5 absent=$6
+  if [[ $rs == serving ]]; then
+    # (i) flattop reports that it serves
+    [[ $hbf == serving ]] && { echo drain; return; }
+    # (ii) flattop cannot be heard, but Forgejo has listed its runner for 5 minutes: it is
+    #      working and only its path to serp is broken
+    if [[ $hbf == stale && ( $fj == idle || $fj == active ) ]] && (( upfor >= CIQ_STANDDOWN_AFTER )); then echo drain; return; fi
+    echo none; return
+  fi
+  # cover (D12): flattop has been absent AND offline in Forgejo for 15 minutes without a break.
+  # A view that is stale or unreadable reads "unknown": no cover (that only delays jobs).
+  if [[ $rs == stopped && $fj == offline ]] && (( absent >= CIQ_COVER_AFTER && fjfor >= CIQ_COVER_AFTER )); then echo start; return; fi
+  echo none
+}
+
 # ---- the two rules -------------------------------------------------------------------------
-# decide HOST STATE OFFREC(0|1) RUNNER HB_FLATTOP -> start | drain | wait | none
-# Phase 2b-2a rules only. Not here yet (2b-3, they need the metric writer's file): serp
-# starting to COVER for an absent flattop, and serp standing down for a flattop it cannot hear.
+# decide HOST STATE OFFREC(0|1) RUNNER HB_FLATTOP [FJ FJ_FOR FJ_UP_FOR ABSENT_FOR] -> start | drain | wait | none
+# The last four (serp only, from the metric writer's view of Forgejo) default to "nothing known".
 decide() {
   local host=$1 state=$2 off=$3 rs=$4 hbf=$5 active=0
   if [[ $host == flattop ]]; then [[ $state == flattop && $off == 0 ]] && active=1
@@ -129,7 +178,7 @@ decide() {
   elif [[ $host == flattop ]]; then
     [[ $rs == serving ]] && echo drain || echo none          # Dave's CPU comes first
   else
-    [[ $rs == serving && $hbf == serving ]] && echo drain || echo none   # only once flattop really serves
+    decide_inactive_serp "$rs" "$hbf" "${6:-unknown}" "${7:-0}" "${8:-0}" "${9:-0}"
   fi
 }
 # start_allowed HOST STATE OFFREC HB_FLATTOP  (the unit's ExecCondition; exit status)
@@ -142,7 +191,7 @@ start_allowed() {
 
 # ---- one reconciler run ---------------------------------------------------------------------
 reconcile() {
-  local host line state off=0 offc flag rs act hbf=stale r
+  local host line state off=0 offc flag rs act hbf=stale r fj=unknown fjfor=0 upfor=0 absent=0
   host=$(ciq_host)
   if [[ $host == flattop ]]; then
     if line=$(remote state-get 2>/dev/null) && state_valid "${line% invalid}"; then
@@ -166,15 +215,16 @@ reconcile() {
     line=$(state_read_local); state=${line%% *}
     [[ $line == *" invalid" ]] && ciq_log "state file missing or invalid: reading it as serp"
     hbf=$(hb_get flattop)
+    if [[ $state != serp ]]; then read -r fj fjfor upfor < <(view_flattop) || true; absent=$(absent_track "$hbf"); fi
   fi
   rs=$(runner_state)
-  act=$(decide "$host" "$state" "$off" "$rs" "$hbf")
+  act=$(decide "$host" "$state" "$off" "$rs" "$hbf" "$fj" "$fjfor" "$upfor" "$absent")
   case $act in
-    start) if run_doctor; then ciq_log "starting the runner (state $state)"; runner_start || ciq_log "start failed"
+    start) if run_doctor; then ciq_log "starting the runner (state $state$([[ $host == serp && $state != serp ]] && echo ": COVERING for flattop, absent ${absent}s, offline in Forgejo ${fjfor}s"))"; runner_start || ciq_log "start failed"
              # let the start settle (start check, clean-up), so the heartbeat below is the outcome
              for _ in 1 2 3 4 5 6 7 8 9 10; do [[ $(unit_prop ActiveState) == activating ]] || break; sleep 1; done
            else ciq_log "doctor FAILS on $host: not starting the runner"; fi;;
-    drain) ciq_log "draining the runner (state $state, off record $off, flattop heartbeat $hbf)"; runner_drain || ciq_log "drain signal failed";;
+    drain) ciq_log "draining the runner (state $state, off record $off, flattop heartbeat $hbf$([[ $host == serp && $state != serp ]] && echo ", Forgejo lists flattop $fj for ${upfor}s"))"; runner_drain || ciq_log "drain signal failed";;
   esac
   rs=$(runner_state)
   if [[ $host == flattop ]]; then remote hb-put flattop "$rs" >/dev/null 2>&1 || ciq_log "heartbeat not written: serp unreachable"

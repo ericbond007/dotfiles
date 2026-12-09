@@ -138,6 +138,51 @@ t "a failing doctor blocks the start"     "action=start runner=stopped" "$(recon
 t "…nothing was started"                  "" "$(cat "$log")"
 DOC=0
 
+# --- serp and an absent flattop: cover (D12) and standing down for a flattop it cannot hear (rule ii)
+view() { local n; n=$(date +%s); printf 'flattop %s %s %s\nserp idle 1 1\nwritten %s\n' "$1" "$(( n - $2 ))" "$(( $3 > 0 ? n - $3 : 0 ))" "$(( n - ${4:-10} ))" > "$CIQ_DIR/forgejo-view"; }
+absent() { local n; n=$(date +%s); echo "$(( n - $1 )) $(( n - ${2:-30} ))" > "$CIQ_DIR/flattop-absent"; }
+cover_world() { rm -f "$CIQ_DIR/draining" "$CIQ_DIR/hb-flattop" "$CIQ_DIR/forgejo-view" "$CIQ_DIR/flattop-absent"; A=inactive; I=""; : > "$log"; state_set flattop >/dev/null; }
+act() { reconcile 2>"$CIQ_DIR/err" | grep -o 'action=[a-z]*'; }
+cover_world; view offline 1000 0; absent 950
+t "cover: flattop absent and offline in Forgejo for 15 minutes: serp starts" "action=start" "$(act)"
+t "…and says that it covers, with both counts" "1" "$(grep -cE 'COVERING for flattop, absent 95[0-9]s, offline in Forgejo 100[0-9]s' "$CIQ_DIR/err")"
+cover_world; view offline 1000 0; absent 100
+t "cover: absent only briefly: nothing" "action=none" "$(act)"
+cover_world; view offline 100 0; absent 1000
+t "cover: offline in Forgejo only briefly: nothing" "action=none" "$(act)"
+cover_world; absent 1000
+t "cover: no view of Forgejo: nothing" "action=none" "$(act)"
+cover_world; view offline 1000 0 500; absent 1000
+t "cover: a stale view of Forgejo: nothing" "action=none" "$(act)"
+cover_world; view idle 1000 1000; absent 1000
+t "cover: Forgejo lists flattop's runner: nothing" "action=none" "$(act)"
+cover_world; view offline 1000 0; absent 1000 400; n=$(date +%s)
+t "cover: this reconciler was not watching (a gap): the count starts again" "action=none yes" "$(act) $( (( $(cut -d' ' -f1 "$CIQ_DIR/flattop-absent") >= n )) && echo yes || echo no)"
+cover_world; view offline 1000 0
+t "cover: the first look counts from now" "action=none" "$(act)"
+cover_world; view offline 1000 0; absent 1000; hb_put flattop draining
+t "cover: flattop reports draining: not absent, and the count is dropped" "action=none no" "$(act) $([[ -e $CIQ_DIR/flattop-absent ]] && echo yes || echo no)"
+cover_world; view offline 1000 0; absent 1000; hb_put flattop stopped
+t "cover: flattop reports stopped (up, but not serving) and is offline in Forgejo: serp starts" "action=start" "$(act)"
+cover_world; view offline 1000 0; absent 1000; DOC=1
+t "cover: a failing doctor still blocks the start" "action=start " "$(act) $(cat "$log")"; DOC=0
+cover_world; A=active; I=new1; view offline 2000 0; absent 2000
+t "covering: serp keeps serving while flattop stays away" "action=none" "$(act)"
+cover_world; A=active; I=new1; view idle 400 400
+t "stand down (ii): flattop unheard but listed by Forgejo for 5 minutes: serp drains" "action=drain" "$(act)"
+cover_world; A=active; I=new1; view active 100 400
+t "stand down (ii): idle then active counts as listed without a break" "action=drain" "$(act)"
+t "…and the log gives the time listed, not the time in one status" "1" "$(grep -cE 'Forgejo lists flattop active for 40[0-9]s' "$CIQ_DIR/err")"
+cover_world; A=active; I=new1; view idle 100 100
+t "stand down (ii): listed only briefly: nothing" "action=none" "$(act)"
+cover_world; A=active; I=new1; view idle 400 400 500
+t "stand down (ii): a stale view: nothing" "action=none" "$(act)"
+cover_world; A=active; I=new1; view idle 400 400; hb_put flattop stopped
+t "stand down (ii) needs flattop UNHEARD: a flattop that reports stopped is believed" "action=none" "$(act)"
+state_set serp >/dev/null; rm -f "$CIQ_DIR/draining"; A=active; I=new1; view idle 400 400; rm -f "$CIQ_DIR/hb-flattop"
+rm -f "$CIQ_DIR/flattop-absent"
+t "state serp: none of this applies, and nothing is counted" "action=none no" "$(act) $([[ -e $CIQ_DIR/flattop-absent ]] && echo yes || echo no)"
+
 # --- reconcile on flattop (the path to serp is a stub over a second directory)
 CIQ_HOST=flattop; S=$(mktemp -d); F=$CIQ_DIR; UP=1; GARB=0
 remote() { (( UP )) || return 255; ( CIQ_DIR=$S; case $1 in state-get) state_read_local;; state-set-if) if (( GARB )); then echo "weird"; else state_set_if "$2" "$3"; fi;; hb-put) hb_put "$2" "$3";; esac ); }

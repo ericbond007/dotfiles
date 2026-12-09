@@ -88,12 +88,12 @@ view_write() {
   tmp=$(mktemp "$CIQ_DIR/.forgejo-view.XXXXXX") || return 1
   # a gap in the readings (the last good one over 150 s ago) is a break: nothing is kept across it
   prev=$(awk '$1 == "written" { print $2; exit }' "$f" 2>/dev/null)
-  [[ $prev =~ ^[0-9]+$ ]] && (( now - prev <= 150 )) || f=/dev/null
+  [[ $prev =~ ^[0-9]+$ ]] && (( prev <= now && now - prev <= 150 )) || f=/dev/null
   for r in $RUNNERS; do
     s=$(status_of "$r" "$rows"); old=""; since=""; up=""
     read -r old since up < <(awk -v n="$r" '$1 == n { print $2, $3, $4; exit }' "$f" 2>/dev/null) || true
-    [[ $old == "$s" && $since =~ ^[0-9]+$ ]] || since=$now
-    if [[ $s == idle || $s == active ]]; then [[ $up =~ ^[1-9][0-9]*$ ]] || up=$now; else up=0; fi
+    [[ $old == "$s" && $since =~ ^[0-9]+$ ]] && (( since <= now )) || since=$now
+    if [[ $s == idle || $s == active ]]; then [[ $up =~ ^[1-9][0-9]*$ ]] && (( up <= now )) || up=$now; else up=0; fi
     echo "$r $s $since $up" >> "$tmp"
   done
   echo "written $now" >> "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$CIQ_DIR/forgejo-view"

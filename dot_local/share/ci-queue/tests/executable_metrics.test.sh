@@ -48,6 +48,10 @@ view_write "$(runner_rows '[{"name":"serp","status":"idle","labels":[]}]')" 1240
 t "view: a runner that is no longer listed reads unknown, up-since 0" "flattop unknown 1240 0" "$(head -1 "$CIQ_DIR/forgejo-view")"
 view_write "$(runner_rows '[{"name":"serp","status":"idle","labels":[]}]')" 1500
 t "view: a gap in the readings is a break (since and up-since restart)" "serp idle 1500 1500" "$(sed -n 2p "$CIQ_DIR/forgejo-view")"
+printf 'serp idle 1500 1500\nwritten 99999999999\n' > "$CIQ_DIR/forgejo-view"; view_write "$(runner_rows '[{"name":"serp","status":"idle","labels":[]}]')" 1560
+t "view: a last reading from the future is a break" "serp idle 1560 1560" "$(sed -n 2p "$CIQ_DIR/forgejo-view")"
+printf 'flattop unknown 1 0\nserp idle 5000 5000\nwritten 1560\n' > "$CIQ_DIR/forgejo-view"; view_write "$(runner_rows '[{"name":"serp","status":"idle","labels":[]}]')" 1600
+t "view: since and up-since from the future are not kept" "serp idle 1600 1600" "$(sed -n 2p "$CIQ_DIR/forgejo-view")"
 # --- a failed read says why in the journal (stderr), never with the token
 export CREDENTIALS_DIRECTORY=$W/cred; mkdir -p "$CREDENTIALS_DIRECTORY"; echo "0123456789abcdef0123456789abcdef01234567" > "$CREDENTIALS_DIRECTORY/forgejo-metrics-token"
 curl() { cat > "$W/curl.in"; printf '{"message":"no"}\n403'; }

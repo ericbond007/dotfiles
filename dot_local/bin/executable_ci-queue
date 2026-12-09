@@ -104,6 +104,7 @@ cmd_status() {
   grep -q '^timer=active' <<<"$sf" || { [[ $sf == unreachable=yes ]] || { echo "  !! serp's reconciler timer is not active"; rc=1; }; }
   grep -q '^timer=active' <<<"$ff" || { [[ $ff == unreachable=yes ]] || { echo "  !! flattop's reconciler timer is not active"; rc=1; }; }
   [[ $hbf == stale && ${state%% *} == flattop ]] && { echo "  !! flattop is the active host but its heartbeat is stale"; rc=1; }
+  [[ ${state%% *} == flattop ]] && grep -q '^runner=serving' <<<"$sf" && ! grep -q '^runner=serving' <<<"$ff" && echo "  serp's runner is serving in flattop's place (covering for an absent flattop, or a switch to flattop is under way)"
   cache=$(sed -n 's/^cache=//p' <<<"$ff")
   [[ -n $cache && -n $state && ${cache%% *} != "${state%% *}" ]] && { echo "  !! flattop's cached state (${cache%% *}) differs from serp's (${state%% *}): flattop cannot reach serp, or a change is under a minute old"; rc=1; }
   [[ $hbf == stale && ${state%% *} == serp && $ff != unreachable=yes ]] && { echo "  !! flattop's heartbeat is stale: it cannot reach serp and acts on its cache"; rc=1; }
