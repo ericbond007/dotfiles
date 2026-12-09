@@ -24,6 +24,8 @@ case $sub in
   offrec-write)  only flattop "$sub"; locked 110 offrec_write "${1:-}" "${2:-}";;   # may wait out a slow reconcile
   offrec-clear)  only flattop "$sub"; locked 110 offrec_clear;;
   runner-state)  runner_state;;
+  tasks)         # collect first, so a job that started seconds ago is listed; a list that may be stale is not handed out
+                 tasks_collect_locked || { ciq_log "task lines could not be collected"; exit 1; }; tasks_get;;
   doctor)        "$CIQ_LIB/doctor";;
   reconcile)     # the timer's entry point: never fails the unit
                  locked 20 reconcile || ciq_log "reconcile did not complete"; exit 0;;

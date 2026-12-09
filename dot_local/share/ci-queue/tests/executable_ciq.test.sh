@@ -8,6 +8,42 @@ export CIQ_DIR; CIQ_DIR=$(mktemp -d); trap 'rm -rf "$CIQ_DIR"' EXIT
 export CIQ_HOST=serp CIQ_FRESH=180
 # shellcheck source=/dev/null
 . "$lib" || { echo "FAIL: cannot source $lib"; exit 1; }
+journal_new() { :; }     # never the real journal in these tests
+
+# --- the tasks a host's runner has taken
+journal_new() { cat <<'J'
+1796417501.278360 flattop forgejo-runner[1133937]: time="2026-12-04T15:51:41-05:00" level=info msg="task 1 repo is eric/ci-scratch https://data.forgejo.org https://git.ericbond.net/"
+1796417502.000001 flattop forgejo-runner[1133937]: time="2026-12-04T15:51:42-05:00" level=info msg="runner: flattop, declared successfully"
+1796417577.253856 flattop forgejo-runner[1133937]: time="2026-12-04T15:52:57-05:00" level=info msg="task 2 repo is eric/fire.Lake_2 https://data.forgejo.org https://git.ericbond.net/"
+1796417578.000000 flattop sudo[55]: msg="task 9 repo is eric/not-the-runner https://x"
+1796417579.000000 flattop forgejo-runner[1133937]: time="x" level=info msg="task 10 repo is eric/bad;name https://x"
+1796417580.000000 flattop forgejo-runner[1133937]: time="x" level=info msg="task x repo is eric/a https://x"
+J
+}
+tasks_collect
+t "collect: the two task lines, as id repo epoch" "1 eric/ci-scratch 1796417501|2 eric/fire.Lake_2 1796417577" "$(paste -sd'|' "$CIQ_DIR/tasks")"
+t "collect: the file is root's alone (jobs must not read which repositories ran here)" "600" "$(stat -c %a "$CIQ_DIR/tasks")"
+for _ in $(seq 1 20001); do echo "5 eric/x 1"; done >> "$CIQ_DIR/tasks"; tasks_collect
+t "collect: a file over 20000 lines is cut to its newest 5000" "5000" "$(grep -c . "$CIQ_DIR/tasks")"
+printf '1 eric/ci-scratch 1796417501
+2 eric/fire.Lake_2 1796417577
+' > "$CIQ_DIR/tasks"; tasks_collect
+t "collect twice: the file has duplicates…" "4" "$(grep -c . "$CIQ_DIR/tasks")"
+t "…tasks_get does not" "1 eric/ci-scratch 1796417501|2 eric/fire.Lake_2 1796417577" "$(tasks_get | paste -sd'|')"
+journal_new() { return 1; }
+echo junk > "$CIQ_DIR/task-cursor"
+t "collect reports a journal that cannot be read" "1" "$(tasks_collect; echo $?)"
+tasks_collect; t "…and removes a cursor journalctl refused, so the next read starts over" "gone" "$([[ -e $CIQ_DIR/task-cursor ]] && echo there || echo gone)"
+journal_new() { echo '1796417501.278360 flattop forgejo-runner[1]: time="x" level=info msg="task 8 repo is eric/a https://x"'; return 124; }
+echo keep > "$CIQ_DIR/task-cursor"; rm -f "$CIQ_DIR/tasks"
+t "collect on a timeout: fails, keeps what was read and keeps the cursor" "124 8 eric/a 1796417501 keep" "$(tasks_collect; echo "$? $(tasks_get) $(cat "$CIQ_DIR/task-cursor")")"
+rm -f "$CIQ_DIR/task-cursor"
+journal_new() { :; }
+t "collect under its own lock" "0" "$(tasks_collect_locked; echo $?)"
+t "…and a failed read comes back through the lock" "1" "$(journal_new() { return 1; }; tasks_collect_locked; echo $?)"
+t "…which is not the switch's lock" "1" "$(ls "$CIQ_DIR" | grep -c '^tasks.lock$')"
+rm -f "$CIQ_DIR/tasks"; t "tasks_get with no file prints nothing" "" "$(tasks_get)"
+journal_new() { :; }
 
 # --- state file
 t "missing state reads serp+invalid" "serp 0 0 invalid" "$(state_read_local)"
@@ -125,5 +161,13 @@ t "…and its cache no longer says flattop"  "serp 0" "$(cache_get | cut -d' ' -
 rm -f "$F/state-cache"; UP=0; offrec_clear
 t "no cache and serp unreachable: assumes serp" "state=serp" "$(reconcile 2>/dev/null | grep -o 'state=[a-z]*')"
 rm -rf "$S"
+
+# --- reconcile collects the tasks
+journal_new() { echo '1796417501.278360 flattop forgejo-runner[1]: time="x" level=info msg="task 7 repo is eric/a https://x"'; }
+rm -f "$CIQ_DIR/tasks"; reconcile >/dev/null 2>&1
+t "reconcile collects the journal's task lines" "7 eric/a 1796417501" "$(tasks_get)"
+journal_new() { return 1; }
+t "reconcile succeeds and still prints its line when the journal cannot be read" "0 1" "$(reconcile >"$CIQ_DIR/out" 2>/dev/null; echo "$? $(grep -c 'state=' "$CIQ_DIR/out")")"
+journal_new() { :; }
 
 echo "passed $pass, failed $fail"; (( fail == 0 ))

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# ci-queue: which host runs fleet CI jobs (design section 6). Phase 2b-2a: status, off, on, doctor.
-# Runs as eric on flattop, serp or wanda; reaches the runner hosts with ssh and sudo.
+# ci-queue: which host runs fleet CI jobs, and what they are running (design section 6).
+# status, off, off --now, on, rerun, doctor. Runs as eric on flattop, serp or wanda; reaches
+# the runner hosts with ssh and sudo, and Forgejo's API as the sessions' account (forge.sh).
 set -uo pipefail
 SERP=${CIQ_SERP_SSH:-serpentii}; FLAT=${CIQ_FLATTOP_SSH:-flattop}
 CIQ=/usr/local/lib/ci-queue/ciq
@@ -17,6 +18,72 @@ H() { # H <flattop|serp> <ciq arguments…>
 }
 die() { echo "ci-queue: $*" >&2; exit 1; }
 
+# ---- Forgejo's view (jobs, hosts, time left). Without it everything else still works. ----
+SHARE=${CIQ_SHARE:-$HOME/.local/share/ci-queue}
+# shellcheck source=/dev/null
+[[ -r $SHARE/forge.sh ]] && . "$SHARE/forge.sh"
+FORGE_OK=0; FORGE_WHY=""; T_OK=1; OFF_FLAG=0
+forge_token() {
+  declare -F forge_init >/dev/null || { FORGE_WHY="$SHARE/forge.sh is missing"; return 1; }
+  [[ $me == serp ]] && { FORGE_WHY="the sessions' token is not read on serp (1Password asks for authorization on its desktop there; Phase 2b-2b part 2)"; return 1; }
+  forge_init || { FORGE_WHY="the sessions' token could not be read from 1Password on this host"; return 1; }
+}
+forge_up() { # token, plus the task ids each host's runner has taken (read fresh)
+  (( FORGE_OK )) && return 0
+  forge_token || return 1
+  T_FLATTOP=$(H flattop tasks 2>/dev/null | cut -d' ' -f1) || { T_OK=0; FORGE_WHY+="flattop's task list could not be read (its jobs show as 'unknown'). "; }
+  T_SERP=$(H serp tasks 2>/dev/null | cut -d' ' -f1) || FORGE_WHY+="serp's task list could not be read (its jobs show as 'unknown'). "
+  FORGE_OK=1
+}
+job_line() { # one forge_jobs row -> one line of text
+  local repo run jid tid st jn wf host created trig ref def now el est
+  IFS="$SEP" read -r repo run jid tid st jn wf host created trig ref def <<<"$1"
+  now=$(date +%s)
+  if [[ $st == running ]]; then
+    if el=$(job_started "$repo" "$jid"); then el=$((now - el)); else el=""; fi
+    if [[ -n $el && $host != unknown ]]; then est=$(est_text "$(estimate "$repo" "$wf" "$jn" "$host" "$el")" "$host")
+    else est="time left unknown (the job's host or start is not known)"; fi
+    echo "$repo  $wf / $jn  run $run  RUNNING on $host  elapsed ${el:+$(fmt_dur "$el")}  $est"
+  else
+    if el=$(iso_epoch "$created"); then el=$((now - el)); else el=0; fi
+    echo "$repo  $wf / $jn  run $run  $st $(fmt_dur "$el")"
+  fi
+}
+# running_rows: every running job (fails if any list could not be read); of_host HOST filters them
+running_rows() { local repos; repos=$(forge_repos) || return 1; forge_jobs $repos | awk -F"$SEP" '$5 == "running"'; }
+of_host() { awk -F"$SEP" -v h="$1" '$8 == h'; }
+jobs_section() {
+  local repos rows r
+  echo "== jobs (Forgejo's view, as the sessions' account)"
+  forge_up || { echo "  not available: $FORGE_WHY"; return 0; }
+  [[ -n $FORGE_WHY ]] && echo "  note: $FORGE_WHY"
+  FORGE_DEADLINE=$((SECONDS + 60))        # this section takes a minute at most
+  repos=$(forge_repos) || { echo "  not available: Forgejo's API did not answer"; return 0; }
+  local frc=0; rows=$(forge_jobs $repos) || frc=1
+  if (( frc )) && [[ -z $rows ]]; then echo "  not available: no run list could be read"; return 0; fi
+  (( frc )) && echo "  note: some runs or jobs could not be read: this list may be incomplete"
+  if [[ -z $rows ]]; then echo "  none running or waiting (in the $(grep -c . <<<"$repos") repositories with Actions that the sessions' account can see)"
+  else while IFS= read -r r <&3; do echo "  $(job_line "$r")"; done 3<<<"$rows"; fi
+}
+off_step5() {
+  local rows r
+  forge_up || { echo "step 5: the job flattop is finishing is not known: $FORGE_WHY"; return 0; }
+  (( T_OK )) || { echo "step 5: the job flattop is finishing is not known: $FORGE_WHY"; return 0; }
+  FORGE_DEADLINE=$((SECONDS + 60))
+  local all
+  all=$(running_rows) || { echo "step 5: the job flattop is finishing is not known: Forgejo's API did not answer (in full, or within a minute)"; return 0; }
+  rows=$(of_host flattop <<<"$all")
+  if [[ -z $rows && -n $(of_host unknown <<<"$all") ]]; then
+    echo "step 5: the job flattop is finishing is not known: a running job's host is not known (look at 'ci-queue status')"; return 0
+  fi
+  if [[ -z $rows ]]; then
+    if [[ $(H flattop runner-state 2>/dev/null) == stopped ]]; then echo "step 5: flattop holds no job"
+    else echo "step 5: flattop's runner is still draining, but Forgejo shows no running job of its (the job may have just ended; look again with 'ci-queue status')"; fi
+    return 0
+  fi
+  while IFS= read -r r <&3; do echo "step 5: flattop is finishing: $(job_line "$r")"; done 3<<<"$rows"
+}
+
 cmd_status() {
   local ff sf state hbf cache rc=0
   ff=$(H flattop facts 2>/dev/null) || ff="unreachable=yes"
@@ -24,6 +91,7 @@ cmd_status() {
   echo "== serp";    sed 's/^/  /' <<<"$sf"
   echo "== flattop"; sed 's/^/  /' <<<"$ff"
   state=$(sed -n 's/^state=//p' <<<"$sf"); hbf=$(sed -n 's/^hb_flattop=\([a-z]*\).*/\1/p' <<<"$sf")
+  jobs_section
   echo "== summary"
   [[ $sf == unreachable=yes ]] && { echo "  !! SERP UNREACHABLE: the recorded state cannot be read"; rc=1; }
   [[ $ff == unreachable=yes ]] && { echo "  !! FLATTOP UNREACHABLE"; rc=1; }
@@ -69,7 +137,70 @@ cmd_off() {
   [[ $rs == draining || $rs == stopped ]] || die "step 3 FAILED: flattop's runner is '$rs', not draining or stopped"
   echo "step 3: flattop's runner is $rs"
   if (( flag )); then echo "step 4: skipped (serp's state not recorded)"; else H serp reconcile | sed 's/^/step 4: serp: /'; fi
-  echo "step 5: the job flattop is finishing and its time left: not available yet (Phase 2b-2b)"
+  OFF_FLAG=$flag
+  off_step5
+}
+
+# off --now: after a completed `off`, cancel the run that holds flattop's job and re-run its
+# cancelled jobs, which serp then takes. Only on Dave's word. Nothing is cancelled unless
+# serp's runner is serving (otherwise nobody would take the re-run) and flattop's job can
+# be identified. A run that tests a push to the default branch is not cancelled.
+cmd_off_now() {
+  local rows r repo run jid tid st jn wf host created trig ref def code s cur all facts rc=0 seen=" " sr="" pre="off --now: flattop is switched off, but nothing was cancelled"
+  unset FORGE_DEADLINE
+  (( OFF_FLAG )) && die "$pre: serp did not record the state, so no runner would take a re-run. Once 'ci-queue status' shows serp serving, run 'ci-queue off --now' again."
+  forge_token || die "$pre: $FORGE_WHY"          # asked first: a refusal that needs no waiting comes at once
+  for _ in $(seq 1 15); do sr=$(H serp runner-state 2>/dev/null) || { sr=""; break; }; [[ $sr == serving ]] && break; sleep 2; done
+  [[ $sr == serving ]] || die "$pre: serp's runner is '${sr:-unreachable}', so nobody would take the re-run"
+  forge_up || die "$pre: $FORGE_WHY"
+  (( T_OK )) || die "$pre: flattop's task list could not be read, so its job cannot be identified"
+  all=$(running_rows) || die "off --now: flattop is switched off, but nothing was cancelled: Forgejo's API did not answer"
+  rows=$(of_host flattop <<<"$all")
+  [[ -z $rows && -n $(of_host unknown <<<"$all") ]] && die "$pre: a running job's host is not known, so it cannot be told whether it is flattop's (look at 'ci-queue status')"
+  [[ -z $rows ]] && { echo "now: flattop holds no job: nothing to cancel"; return 0; }
+  while IFS= read -r r <&3; do
+    IFS="$SEP" read -r repo run jid tid st jn wf host created trig ref def <<<"$r"
+    [[ $seen == *" $repo#$run "* ]] && continue
+    seen+="$repo#$run "
+    # trigger and branch from the run itself: a list that leaves them out must never get a master run cancelled
+    facts=$(run_facts "$repo" "$run") || facts=""
+    IFS="$SEP" read -r trig ref def <<<"$facts"
+    if [[ -z $trig || -z $ref || -z $def ]]; then
+      echo "now: NOT cancelled: $repo run $run: its trigger or branch could not be read"; rc=1; continue
+    fi
+    if [[ $trig == push && $ref == "$def" ]]; then
+      echo "now: NOT cancelled: $repo run $run tests a push to $def. It finishes on flattop: $(job_line "$r")"; continue
+    fi
+    # still flattop's, still running? (its job may have ended while this command ran)
+    cur=$(jobs_of "$repo" "$run") || { echo "now: $repo run $run: its job list could not be read again: nothing cancelled"; rc=1; continue; }
+    [[ -n $(awk -F"$SEP" -v j="$jid" -v t="$tid" '$1 == j && $2 == t && $3 == "running"' <<<"$cur") ]] ||
+      { echo "now: $repo run $run: flattop's job is no longer running: nothing cancelled"; continue; }
+    code=$(api_post "/repos/$repo/actions/runs/$run/cancel")
+    [[ $code == 204 ]] || { echo "now: the cancel of $repo run $run FAILED (HTTP $code)"; rc=1; continue; }
+    s=unreadable                      # 204 is also the answer for a finished run: read the status
+    for _ in $(seq 1 45); do
+      s=$(run_status "$repo" "$run") || s=unreadable
+      [[ $s == running || $s == waiting || $s == unreadable ]] || break
+      sleep 2
+    done
+    if [[ $s != cancelled ]]; then
+      echo "now: $repo run $run reads '$s' after the cancel: not re-run$([[ $s == success ]] || echo "; if it ends cancelled: ci-queue rerun $repo $run")"; [[ $s == success ]] || rc=1; continue
+    fi
+    echo "now: cancelled $repo run $run ($wf / $jn)"
+    rerun_jobs "$repo" "$run" cancelled | sed 's/^/now: /'; (( PIPESTATUS[0] == 0 )) || rc=1
+  done 3<<<"$rows"
+  echo "now: flattop's runner is $(H flattop runner-state 2>/dev/null || echo unreachable)"
+  return $rc
+}
+
+cmd_rerun() {
+  local repo=${1:-} run=${2:-} s
+  [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ && $run =~ ^[0-9]+$ ]] || die "usage: ci-queue rerun <owner/repo> <run id>   (the 'run' number that 'ci-queue status' prints, not the number in the run's link)"
+  forge_token || die "rerun: $FORGE_WHY"
+  s=$(run_status "$repo" "$run") || die "rerun: run $run of $repo could not be read"
+  [[ $s == failure || $s == cancelled ]] || die "rerun: run $run reads '$s'; only a failed or cancelled run is re-run"
+  rerun_jobs "$repo" "$run" 'failure|cancelled' || die "rerun: not completed"
+  echo "run $run now reads: $(run_status "$repo" "$run" || echo unreadable)"
 }
 
 cmd_on() {
@@ -91,11 +222,12 @@ cmd_doctor() {
   return $rc
 }
 
+[[ ${CIQ_SOURCE_ONLY:-0} == 1 ]] && return 0 2>/dev/null    # the tests source this file for its functions
 case ${1:-} in
   status) cmd_status;;
-  off) [[ ${2:-} == --now ]] && die "'off --now' arrives with Phase 2b-2b"; cmd_off;;
+  off) case ${2:-} in "") cmd_off;; --now) cmd_off; cmd_off_now;; *) die "usage: ci-queue off [--now]";; esac;;
   on) cmd_on;;
   doctor) cmd_doctor;;
-  rerun) die "'rerun' arrives with Phase 2b-2b";;
-  *) echo "usage: ci-queue status | off | on | doctor" >&2; exit 2;;
+  rerun) cmd_rerun "${2:-}" "${3:-}";;
+  *) echo "usage: ci-queue status | off [--now] | on | rerun <owner/repo> <run id> | doctor" >&2; exit 2;;
 esac

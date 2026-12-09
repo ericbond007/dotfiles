@@ -80,6 +80,35 @@ runner_drain() { # TERM to the main process only; mark the run ONLY if it was re
 }
 run_doctor() { "$CIQ_LIB/doctor" >/dev/null 2>&1 9>&-; }                           # replaced in the tests
 
+# ---- the tasks this host's runner has taken: "task-id owner/repo epoch", one per line ------
+# The runner logs a task's start (never its end) as: … msg="task 31 repo is eric/x https://…".
+# The reconciler copies those lines out of the journal before the journal rotates; ci-queue
+# uses them to tell which host ran which job. The cursor file makes each call continue
+# where the last one stopped; with no cursor file the whole journal is read once.
+# Only lines journald itself attributes to the runner binary (to fake one a job would have
+# to run the runner binary on a journal stream of its own), 20 s at most, and the file is
+# kept under 20000 lines.
+# (journalctl takes --cursor-file or --since, not both, so a first read is the whole journal:
+# measured at 5 to 21 ms on both hosts. A read that timed out writes no cursor and is tried
+# again in full next time; `ciq tasks` fails meanwhile, which makes `off --now` refuse.)
+journal_new() { timeout 20 journalctl _SYSTEMD_UNIT="$CIQ_UNIT" _EXE=/usr/bin/forgejo-runner --cursor-file="$CIQ_DIR/task-cursor" -o short-unix --no-pager -q 2>/dev/null 9>&-; }   # replaced in the tests
+# Fails (after keeping what it did read) when the journal read failed. A cursor journalctl
+# refuses (exit 1) is removed: the next read starts over, and duplicates are dropped on read.
+tasks_collect() {
+  local f=$CIQ_DIR/tasks out jr um
+  out=$(journal_new); jr=$?
+  um=$(umask); umask 077
+  sed -n 's|^\([0-9]\+\)\.[0-9]* [^ ]* forgejo-runner\[[0-9]*\]: .*msg="task \([0-9]\+\) repo is \([A-Za-z0-9._-]\+/[A-Za-z0-9._-]\+\) .*|\2 \3 \1|p' <<<"$out" >> "$f"
+  if [[ -f $f ]] && (( $(wc -l < "$f") > 20000 )); then tail -n 5000 "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"; fi
+  chmod 0600 "$f" 2>/dev/null          # read only through `sudo ciq tasks`: a job must not see which repositories ran here
+  umask "$um"
+  (( jr == 1 )) && rm -f "$CIQ_DIR/task-cursor"
+  return "$jr"
+}
+# Under a lock of its own, so reading the journal never holds the switch's lock.
+tasks_collect_locked() { ( flock -w 20 8 || exit 1; tasks_collect ) 8>"$CIQ_DIR/tasks.lock"; }
+tasks_get() { tail -n 5000 "$CIQ_DIR/tasks" 2>/dev/null | sort -un; }   # one line per task id, oldest first
+
 # ---- flattop's path to serp ---------------------------------------------------------------
 # As root on flattop: eric's key, 5 s to connect, 25 s in all, never a prompt. Replaced in the tests.
 remote() { sudo -n -u eric timeout 25 ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 "$CIQ_SERP_SSH" sudo -n "$CIQ_LIB/ciq" "$@" 9>&-; }
@@ -150,4 +179,7 @@ reconcile() {
   if [[ $host == flattop ]]; then remote hb-put flattop "$rs" >/dev/null 2>&1 || ciq_log "heartbeat not written: serp unreachable"
   else hb_put serp "$rs"; fi
   echo "$host state=$state off=$off action=$act runner=$rs"
+  flock -u 9 2>/dev/null     # the switch's work is done: give its lock back before the journal is read
+  tasks_collect_locked || ciq_log "the runner's task lines were not collected (journal read failed or timed out)"
+  return 0
 }
