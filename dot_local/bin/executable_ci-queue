@@ -280,8 +280,9 @@ base_requires_ok() {
     ok=0
     while IFS="$SEP" read -r st ctx <&5; do
       # As written, or else as a pattern (the unquoted right side is a pattern on purpose).
-      # Not as a pattern when the name holds one of bash's own operators, ?( *( +( @( !( :
-      # Forgejo takes those literally. Forgejo's {a,b} is not understood here and refuses.
+      # Not as a pattern when the name holds ?( *( +( @( !( (bash's own operators; Forgejo reads
+      # ( literally, ? and * as wildcards): such a name is compared as written, which can only
+      # refuse. Forgejo's {a,b} is not understood here and refuses.
       # shellcheck disable=SC2053
       if [[ $st == success ]] && { [[ $ctx == "$want" ]] || { [[ $want != *[?*+@!]\(* ]] && [[ $ctx == $want ]]; }; }; then ok=1; break; fi
     done 5<<<"$PR_ROWS"

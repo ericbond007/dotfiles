@@ -266,11 +266,11 @@ t "merge: a required check that was only skipped does not count" "1 " "$( (cmd_m
 mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["ci / * (pull_request)"]}'
 t "merge: a required check written as a pattern is matched" "0" "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?)"
 mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["deploy / *"]}'
-mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["!(nothing)"]}'
-t "merge: a required name with a bash-only pattern operator is not read as a pattern (Forgejo takes it literally)" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
-mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["ci / check*(pull_request)"]}'
-t "merge: …nor one inside a name" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
 t "merge: …and a pattern nothing matches refuses" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["!(nothing)"]}'
+t "merge: a required name holding one of bash's own pattern operators is compared as written only" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["ci / @(check|nothing) (pull_request)"]}'
+t "merge: …also when the operator sits inside the name" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
 mworld; rm -f "$FX/$(key /repos/eric/a/branches/master)"
 out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
 t "merge: a protection that cannot be read: nothing is sent" "1  1" "$rc $(posts) $(grep -c "the protection of master could not be read. Nothing was merged." <<<"$out")"
