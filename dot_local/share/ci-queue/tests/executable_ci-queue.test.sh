@@ -165,7 +165,9 @@ SHA=1111111111111111111111111111111111111111
 pr() { fx "/repos/eric/a/pulls/7" "{\"state\":\"$1\",\"merged\":$2,\"draft\":$3,\"mergeable\":true,\"head\":{\"sha\":\"$SHA\"},\"base\":{\"ref\":\"master\"}}"; }
 chk() { fx "/repos/eric/a/commits/$SHA/status?limit=50" "$1"; }
 GREEN='{"state":"success","total_count":2,"statuses":[{"status":"success","context":"ci / check (pull_request)"},{"status":"success","context":"ci / lint (pull_request)"}]}'
-mworld() { rm -rf "$FX"; mkdir -p "$FX"; : > "$POSTS"; pr open false false; chk "$GREEN"; SENDCODE=200; SENDBODY='{}'; ONMERGE=""; }
+prot() { fx "/repos/eric/a/branches/master" "$1"; }
+PROT='{"protected":true,"enable_status_check":true,"status_check_contexts":["ci / check (pull_request)"]}'
+mworld() { rm -rf "$FX"; mkdir -p "$FX"; : > "$POSTS"; pr open false false; chk "$GREEN"; prot "$PROT"; SENDCODE=200; SENDBODY='{}'; ONMERGE=""; }
 mworld; out=$( cmd_checks eric/a 7 2>&1 ); rc=$?
 t "checks: green is exit 0 and lists each check" "0 2" "$rc $(grep -c '^  success  ci / ' <<<"$out")"
 mworld; out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
@@ -241,8 +243,45 @@ mworld; chk "$(jq -cn '{state:"success", total_count:50, statuses:[range(0;50) |
 t "checks: 50 checks or more may be cut off: exit 3, and merge sends nothing" "3 1 " "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?) $( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
 mworld; chk "$(jq -cn '{state:"success", total_count:49, statuses:[range(0;49) | {status:"success", context:"c\(.)"}]}')"
 t "checks: 49 checks are all read: green" "0" "$( (cmd_checks eric/a 7) >/dev/null 2>&1; echo $?)"
+# --- the base branch must require a check, and each required check must have succeeded
+api_send() { echo "$1 $2 $3" >> "$POSTS"; [[ $SENDCODE == 200 && -n ${ONMERGE:-} ]] && eval "$ONMERGE"; printf '%s\n%s\n' "$SENDBODY" "$SENDCODE"; }   # the plain stand-in again
+mworld; prot '{"protected":false,"enable_status_check":false,"status_check_contexts":null}'
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: a base branch with no protection: nothing is sent, rc 1" "1 " "$rc $(posts)"
+t "merge: …and it says why and whom to tell" "1" "$(grep -c "master has no required checks.*Nothing was merged. Tell Dave" <<<"$out")"
+mworld; prot '{"protected":true,"enable_status_check":false,"status_check_contexts":["ci / check (pull_request)"]}'
+t "merge: a protection with its status check switched off is no gate" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":[]}'
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: a protection that names no check is refused as having none" "1  1" "$rc $(posts) $(grep -c "master has no required checks" <<<"$out")"
+mworld; prot '{"protected":false,"enable_status_check":true,"status_check_contexts":["ci / check (pull_request)"]}'
+t "merge: a branch that does not read protected is no gate, whatever else it reads" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["ci / lint (pull_request)","build [x]"]}'; chk '{"state":"success","total_count":2,"statuses":[{"status":"success","context":"ci / lint (pull_request)"},{"status":"success","context":"build [x]"}]}'
+t "merge: a required check whose name has pattern characters matches itself as written" "0" "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?)"
+mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["ci / check (pull_request)","build / image (pull_request)"]}'
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: a required check that never ran: nothing is sent, and it is named" "1  1" "$rc $(posts) $(grep -c "the required check 'build / image (pull_request)' of master has no successful run on 1111111111. Nothing was merged." <<<"$out")"
+mworld; chk '{"state":"success","total_count":2,"statuses":[{"status":"skipped","context":"ci / check (pull_request)"},{"status":"success","context":"ci / lint (pull_request)"}]}'
+t "merge: a required check that was only skipped does not count" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["ci / * (pull_request)"]}'
+t "merge: a required check written as a pattern is matched" "0" "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?)"
+mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["deploy / *"]}'
+mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["!(nothing)"]}'
+t "merge: a required name with a bash-only pattern operator is not read as a pattern (Forgejo takes it literally)" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["ci / check*(pull_request)"]}'
+t "merge: …nor one inside a name" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+t "merge: …and a pattern nothing matches refuses" "1 " "$( (cmd_merge eric/a 7) >/dev/null 2>&1; echo $?) $(posts)"
+mworld; rm -f "$FX/$(key /repos/eric/a/branches/master)"
+out=$( cmd_merge eric/a 7 2>&1 ); rc=$?
+t "merge: a protection that cannot be read: nothing is sent" "1  1" "$rc $(posts) $(grep -c "the protection of master could not be read. Nothing was merged." <<<"$out")"
+mworld; out=$( cmd_checks eric/a 7 2>&1 )
+t "checks: names what the base branch requires" "1" "$(grep -c "^  required on master: ci / check (pull_request)$" <<<"$out")"
+mworld; prot '{"protected":true,"enable_status_check":true,"status_check_contexts":["a, b","c"]}'; out=$( cmd_checks eric/a 7 2>&1 )
+t "checks: …joined with commas, a comma inside a name left alone" "1" "$(grep -c "^  required on master: a, b, c$" <<<"$out")"
+mworld; prot '{"protected":false,"enable_status_check":false,"status_check_contexts":null}'; out=$( cmd_checks eric/a 7 2>&1 ); rc=$?
+t "checks: says when the base branch requires nothing (its exit code is about the checks only)" "0 1" "$rc $(grep -c "^  required on master: NOTHING (ci-queue merge will refuse)$" <<<"$out")"
 t "checks: bad arguments are exit 3 (not 1, which means a failed check)" "3" "$( (cmd_checks eric/a) >/dev/null 2>&1; echo $?)"
 mworld; chk '{"state":"","total_count":0,"statuses":null}'
-t "checks: with no check, no empty line is printed" "1" "$( (cmd_checks eric/a 7) 2>/dev/null | grep -c '')"
+t "checks: with no check: the header and the required line, no empty line" "2 0" "$( (cmd_checks eric/a 7) 2>/dev/null | grep -c '') $( (cmd_checks eric/a 7) 2>/dev/null | grep -c '^$')"
 
 echo "passed $pass, failed $fail"; (( fail == 0 ))

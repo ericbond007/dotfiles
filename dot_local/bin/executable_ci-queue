@@ -240,7 +240,7 @@ pr_checks() { # repo number
   echo "pull request $pr of $repo ($state): head ${PR_SHA:0:10}, checks '$cstate' ($ccount)"
   [[ $ccount =~ ^[1-9][0-9]*$ ]] && tail -n +2 <<<"$checks" | sed "s/$SEP/  /; s/^/  /"
   [[ $ccount =~ ^[1-9][0-9]*$ ]] || return 2                   # no check at all is not green
-  rows=$(tail -n +2 <<<"$checks")
+  rows=$(tail -n +2 <<<"$checks"); PR_ROWS=$rows
   (( $(grep -c . <<<"$rows") < 50 )) || { echo "${PR_SHA:0:10} has 50 checks or more: not all of them could be read" >&2; return 3; }
   # green: the combined state reads success, every check reads success or skipped, at least one reads success
   if [[ $cstate == success ]] && grep -q "^success$SEP" <<<"$rows" && ! grep -qvE "^(success|skipped)$SEP" <<<"$rows"; then return 0; fi
@@ -252,7 +252,41 @@ PRARGS='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
 cmd_checks() {
   [[ ${1:-} =~ $PRARGS && ${2:-} =~ ^[0-9]+$ ]] || { echo "ci-queue: usage: ci-queue checks <owner/repo> <pull request number>" >&2; return 3; }
   forge_token || { echo "ci-queue: checks: $FORGE_WHY" >&2; return 3; }
-  pr_checks "$1" "$2"
+  local rc rules req
+  pr_checks "$1" "$2"; rc=$?
+  if (( rc != 3 )) && [[ -n ${PR_BASE:-} ]]; then      # what the base branch requires: information only
+    if rules=$(branch_rules "$1" "$PR_BASE"); then
+      req=$(tail -n +2 <<<"$rules" | awk 'NR > 1 { printf ", " } { printf "%s", $0 }')
+      if [[ $(head -n1 <<<"$rules") == "true${SEP}true" && -n $req ]]; then echo "  required on $PR_BASE: $req"
+      else echo "  required on $PR_BASE: NOTHING (ci-queue merge will refuse)"; fi
+    else echo "  required on $PR_BASE: could not be read"; fi
+  fi
+  return "$rc"
+}
+# base_requires_ok REPO: the base branch must be protected with at least one required check
+# (Dave, 2026-12-09: otherwise this command would be the only gate), and every required
+# check must have a SUCCESSFUL status on the checked commit (skipped does not count).
+# A protection with its status check on but no check named is refused too. Required checks
+# may be patterns, as Forgejo allows: a check counts if it equals the required name as
+# written or matches it as a shell pattern; one this cannot match refuses, never merges.
+base_requires_ok() {
+  local repo=$1 rules prot esc req want st ctx ok
+  rules=$(branch_rules "$repo" "$PR_BASE") || die "merge: the protection of $PR_BASE could not be read. Nothing was merged. Try again; if it repeats, tell Dave."
+  IFS="$SEP" read -r prot esc <<<"$(head -n1 <<<"$rules")"
+  req=$(tail -n +2 <<<"$rules")
+  [[ $prot == true && $esc == true && -n $req ]] ||
+    die "merge: $PR_BASE has no required checks, so this command would be the only thing between a pull request and $PR_BASE. Nothing was merged. Tell Dave: the branch needs a protection rule with a required check."
+  while IFS= read -r want <&4; do
+    ok=0
+    while IFS="$SEP" read -r st ctx <&5; do
+      # As written, or else as a pattern (the unquoted right side is a pattern on purpose).
+      # Not as a pattern when the name holds one of bash's own operators, ?( *( +( @( !( :
+      # Forgejo takes those literally. Forgejo's {a,b} is not understood here and refuses.
+      # shellcheck disable=SC2053
+      if [[ $st == success ]] && { [[ $ctx == "$want" ]] || { [[ $want != *[?*+@!]\(* ]] && [[ $ctx == $want ]]; }; }; then ok=1; break; fi
+    done 5<<<"$PR_ROWS"
+    (( ok )) || die "merge: the required check '$want' of $PR_BASE has no successful run on ${PR_SHA:0:10}. Nothing was merged. It is missing or was only skipped: if no job of this pull request produces that check, tell Dave."
+  done 4<<<"$req"
 }
 # merge: merges a pull request only if every check of its head commit reads success, and
 # pins the merge to that commit, so a push that lands in between makes Forgejo refuse.
@@ -271,6 +305,7 @@ cmd_merge() {
     *) die "merge: the pull request or its checks could not be read. Nothing was merged.";;
   esac
   [[ $PR_STATE == "open merged=false draft=false" ]] || die "merge: pull request $pr is '$PR_STATE', not an open, unmerged, non-draft pull request. Nothing was merged."
+  base_requires_ok "$repo"
   out=$(api_send POST "/repos/$repo/pulls/$pr/merge" "$(jq -cn --arg d "$style" --arg h "$PR_SHA" '{Do: $d, head_commit_id: $h}')")
   code=${out##*$'\n'}
   if [[ $code != 200 ]]; then

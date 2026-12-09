@@ -75,6 +75,13 @@ fx "/repos/eric/a/commits/1111111111111111111111111111111111111111/status?limit=
 t "commit_checks: the combined line, then one line per check, names cleaned" "success${S}2|success${S}ci / check (pull_request)|success${S}lint?[31m" "$(commit_checks eric/a 1111111111111111111111111111111111111111 | paste -sd'|')"
 fx "/repos/eric/a/commits/2222222222222222222222222222222222222222/status?limit=50" '{"state":"","total_count":0,"statuses":null}'
 t "commit_checks with no check at all" "${S}0" "$(commit_checks eric/a 2222222222222222222222222222222222222222)"
+fx "/repos/eric/a/branches/master" '{"name":"master","protected":true,"enable_status_check":true,"status_check_contexts":["ci / check (pull_request)","lint\u001b[0m"]}'
+t "branch_rules: protected and status-check flags, then one required check per line, cleaned" "true${S}true|ci / check (pull_request)|lint?[0m" "$(branch_rules eric/a master | paste -sd'|')"
+fx "/repos/eric/a/branches/release/1.0" '{"name":"release/1.0","protected":false,"enable_status_check":false,"status_check_contexts":null}'
+t "branch_rules: a branch name with a slash keeps it in the path; no protection" "false${S}false" "$(branch_rules eric/a release/1.0 | paste -sd'|')"
+fx "/repos/eric/a/branches/a%20b%3Fc" '{"protected":true,"enable_status_check":true,"status_check_contexts":["x"]}'
+t "branch_rules: other characters of a branch name are encoded" "true${S}true|x" "$(branch_rules eric/a 'a b?c' | paste -sd'|')"
+t "branch_rules of an unreadable branch fails" "1" "$(branch_rules eric/a nope >/dev/null 2>&1; echo $?)"
 t "run_facts of an unreadable run fails" "1" "$(run_facts eric/a 999 >/dev/null 2>&1; echo $?)"
 t "run_status of an unreadable run fails" "1" "$(run_status eric/a 999 >/dev/null 2>&1; echo $?)"
 fx "/repos/eric/a/actions/jobs/32" '{"id":32,"status":"running","task_id":31,"steps":[{"number":0,"status":"success","started":"2026-12-08T16:36:44-05:00","stopped":"2026-12-08T16:36:44-05:00"},{"number":1,"status":"running","started":"2026-12-08T16:36:44-05:00","stopped":null}]}'

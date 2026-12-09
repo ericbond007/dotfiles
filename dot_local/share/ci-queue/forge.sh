@@ -72,6 +72,12 @@ pr_facts() { # repo number -> state, merged, draft, head commit, base branch, me
 commit_checks() {
   api_get "/repos/$1/commits/$2/status?limit=50" | jq -r '([.state, .total_count] | map((if . == null then "" else tostring end) | gsub("[\u0000-\u001f\u007f-\u009f]"; "?")) | join("\u001f")), ((.statuses // [])[] | [.status, .context] | map((if . == null then "" else tostring end) | gsub("[\u0000-\u001f\u007f-\u009f]"; "?")) | join("\u001f"))'
 }
+# branch_rules REPO BRANCH: first line whether the branch is protected and whether its
+# status check is switched on; then one line per required check (a name or a pattern).
+branch_rules() {
+  local b; b=$(jq -rn --arg b "$2" '$b | @uri | gsub("%2F"; "/")')
+  api_get "/repos/$1/branches/$b" | jq -r '([.protected, .enable_status_check] | map((if . == null then "" else tostring end) | gsub("[\u0000-\u001f\u007f-\u009f]"; "?")) | join("\u001f")), ((.status_check_contexts // [])[] | [.] | map((if . == null then "" else tostring end) | gsub("[\u0000-\u001f\u007f-\u009f]"; "?")) | join("\u001f"))'
+}
 job_started() { # repo job -> epoch of its first step's start
   local j; j=$(api_get "/repos/$1/actions/jobs/$2") || return 1
   iso_epoch "$(jq -r '[.steps[]?.started | select(.)] | first // empty' <<<"$j")"
