@@ -1,0 +1,154 @@
+#!/bin/bash
+# ci-queue metrics: the metric writer of the fleet CI queue (design sections 6 and 9).
+# Runs on serp only, as root, once a minute from ci-queue-metrics.timer. It writes
+#   $TFDIR/ci_queue.prom       for node-exporter's textfile collector (the queue alerts), and
+#   $CIQ_DIR/forgejo-view      what Forgejo says of each runner and since when (read by the
+#                              reconciler's cover rules and by `ci-queue status`).
+# Forgejo is read with a read-only token of Dave's account, handed over by systemd as a
+# credential and passed to curl on standard input: never an argument, a file or a log.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+set -uo pipefail
+CIQ_LIB=${CIQ_LIB:-/usr/local/lib/ci-queue}
+# shellcheck source=/dev/null
+. "$CIQ_LIB/lib.sh" || exit 1
+TFDIR=${CIQ_TFDIR:-/var/lib/prometheus-node-exporter/textfile}
+URL=${CIQ_FORGE_URL:-https://git.ericbond.net/api/v1}
+RUNNERS="flattop serp"            # the names the two runners are registered under
+
+# adm_get PATH: the body on stdout; fails unless the answer is 2xx, and then says why on
+# stderr (the journal): the path without its query and the code, never the token or curl's
+# own messages. Replaced in the tests.
+adm_get() {
+  local t=${CREDENTIALS_DIRECTORY:-/nonexistent}/forgejo-metrics-token out code
+  [[ -r $t ]] || return 1
+  out=$( { printf 'header = "Authorization: token '; tr -d '\r\n' < "$t"; printf '"\n'; } |
+         curl -sS -m 15 -H 'Accept: application/json' -K - -w '\n%{http_code}' "$URL$1" 2>/dev/null) || { echo "ci-queue metrics: GET ${1%%\?*}: curl exit $?" >&2; return 1; }
+  code=${out##*$'\n'}; [[ $code == 2* ]] || { echo "ci-queue metrics: GET ${1%%\?*}: HTTP $code" >&2; return 1; }
+  printf '%s\n' "${out%$'\n'*}"
+}
+# as_list JSON: the body as a JSON array; null reads as [] (how some handlers send an empty
+# list); anything else fails.
+as_list() { jq -ce 'if . == null then [] elif type == "array" then . else error("not a list") end' <<<"$1" 2>/dev/null || { echo "ci-queue metrics: an answer from Forgejo is not a JSON list" >&2; return 1; }; }
+reach_ok() {   # the job-reach rules are loaded (three of the runner's start checks). Replaced in the tests.
+  local u; u=$(id -u forgejo-runner 2>/dev/null) || return 1
+  nft list chain inet fleetci output 2>/dev/null | grep -q "meta skuid $u jump runner_out" &&
+    nft list chain inet fleetci runner_out 2>/dev/null | grep -q 'c_out_rej.*jump out_rej' &&
+    nft list set inet fleetci allowed_cg 2>/dev/null | grep -q '"system.slice/docker.service"'
+}
+
+# runner_rows JSON: one line per registered runner "name status labels,…" (labels without
+# their ":kind" suffix). Names and statuses are cut down to plain words.
+runner_rows() {
+  jq -r '.[] | [(.name // "" | gsub("[^A-Za-z0-9._-]"; "")), (.status // "" | gsub("[^a-z]"; "")), ([.labels[]? | tostring | sub(":.*$"; "") | gsub("[^A-Za-z0-9._-]"; "")] | join(","))] | join(" ")' <<<"$1"
+}
+# status_of NAME ROWS: offline | idle | active | unknown. A runner that is not registered
+# at all, or is listed with a status this does not know, reads unknown.
+status_of() {
+  local s; s=$(awk -v n="$1" '$1 == n { print $2 }' <<<"$2" | sort -u)
+  # the name is not unique in Forgejo: if any entry of that name is active the runner is
+  # active, else if any is idle it is idle (an old registration left behind reads offline)
+  if grep -qx active <<<"$s"; then echo active; elif grep -qx idle <<<"$s"; then echo idle
+  elif grep -qx offline <<<"$s"; then echo offline; else echo unknown; fi
+}
+# unrunnable JOBS_JSON ROWS: how many waiting jobs no registered runner offers every label of
+unrunnable() {
+  local n=0 labs lab ok rn rl r
+  while IFS= read -r labs; do
+    ok=0
+    while read -r rn _ rl; do
+      [[ -n $rn ]] || continue          # no runner registered: nobody can run anything
+      r=1; for lab in ${labs//,/ }; do [[ ",$rl," == *",$lab,"* ]] || { r=0; break; }; done
+      (( r )) && { ok=1; break; }
+    done <<<"$2"
+    (( ok )) || n=$((n + 1))
+  done < <(jq -r '.[] | select(.status == "waiting") | [.runs_on[]? | tostring | gsub("[^A-Za-z0-9._-]"; "")] | join(",")' <<<"$1")
+  echo "$n"
+}
+# oldest_waiting JOBS_JSON NOW: seconds the longest-waiting job has been waiting. The API
+# gives a job no times, so the first time each job id is seen waiting is kept in a file.
+oldest_waiting() {
+  local f=$CIQ_DIR/waiting-seen now=$2 id first min=$2 tmp
+  tmp=$(mktemp "$CIQ_DIR/.waiting-seen.XXXXXX") || { echo 0; return; }
+  while read -r id; do
+    [[ $id =~ ^[0-9]+$ ]] || continue
+    first=$(awk -v i="$id" '$1 == i { print $2; exit }' "$f" 2>/dev/null)
+    [[ $first =~ ^[0-9]+$ ]] || first=$now
+    echo "$id $first" >> "$tmp"; (( first < min )) && min=$first
+  done < <(jq -r '.[] | select(.status == "waiting") | .id' <<<"$1")
+  mv -f "$tmp" "$f"
+  echo $(( now - min ))
+}
+# view_write ROWS NOW: per runner "runner status since up-since", then "written epoch".
+# "Since" is kept while the status stays the same. "Up-since" is kept while the runner stays
+# listed (idle or active, in either order) and is 0 when it is offline or not listed: the
+# reconciler's rules need "listed (or offline) for N minutes without a break", so both are
+# only kept from one reading to the next.
+view_write() {
+  local f=$CIQ_DIR/forgejo-view rows=$1 now=$2 r s old since up tmp prev
+  tmp=$(mktemp "$CIQ_DIR/.forgejo-view.XXXXXX") || return 1
+  # a gap in the readings (the last good one over 150 s ago) is a break: nothing is kept across it
+  prev=$(awk '$1 == "written" { print $2; exit }' "$f" 2>/dev/null)
+  [[ $prev =~ ^[0-9]+$ ]] && (( now - prev <= 150 )) || f=/dev/null
+  for r in $RUNNERS; do
+    s=$(status_of "$r" "$rows"); old=""; since=""; up=""
+    read -r old since up < <(awk -v n="$r" '$1 == n { print $2, $3, $4; exit }' "$f" 2>/dev/null) || true
+    [[ $old == "$s" && $since =~ ^[0-9]+$ ]] || since=$now
+    if [[ $s == idle || $s == active ]]; then [[ $up =~ ^[1-9][0-9]*$ ]] || up=$now; else up=0; fi
+    echo "$r $s $since $up" >> "$tmp"
+  done
+  echo "written $now" >> "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$CIQ_DIR/forgejo-view"
+}
+
+# render NOW: everything as Prometheus text on stdout. Returns 0 always; what could not be
+# read is said in the metrics themselves.
+render() {
+  local now=$1 line host epoch valid=1 h v a s st rows="" runners jobs api=0 waiting=0 active=0 unrun=0 oldest=0 t
+  line=$(state_read_local); read -r host _ epoch _ <<<"$line"
+  [[ $line == *" invalid" ]] && valid=0
+  echo "# HELP ci_queue_state_valid 1 if the recorded state file on serp is present and well-formed"
+  echo "ci_queue_state_valid $valid"
+  for h in flattop serp; do echo "ci_queue_state{active=\"$h\"} $([[ $host == "$h" ]] && echo 1 || echo 0)"; done
+  echo "ci_queue_state_change_seconds $epoch"
+  for h in flattop serp; do
+    v=$(hb_get "$h"); a=$(hb_age "$h"); (( a < 0 )) && a=999999999
+    echo "ci_queue_heartbeat_age_seconds{runner_host=\"$h\"} $a"
+    for s in serving draining stopped stale; do echo "ci_queue_heartbeat_state{runner_host=\"$h\",state=\"$s\"} $([[ $v == "$s" ]] && echo 1 || echo 0)"; done
+  done
+  if runners=$(adm_get "/admin/actions/runners?limit=50") && jobs=$(adm_get "/admin/actions/runners/jobs") &&
+     runners=$(as_list "$runners") && jobs=$(as_list "$jobs") && rows=$(runner_rows "$runners"); then
+    api=1
+    waiting=$(jq '[.[] | select(.status == "waiting")] | length' <<<"$jobs")
+    unrun=$(unrunnable "$jobs" "$rows"); oldest=$(oldest_waiting "$jobs" "$now")
+    view_write "$rows" "$now"
+  fi
+  echo "# HELP ci_queue_forgejo_api_ok 1 if this run read the runners and the waiting jobs from Forgejo"
+  echo "ci_queue_forgejo_api_ok $api"
+  if (( api )); then
+    for h in $RUNNERS; do
+      st=$(status_of "$h" "$rows"); [[ $st == active ]] && active=$((active + 1))
+      for s in offline idle active unknown; do echo "ci_queue_forgejo_runner_status{runner=\"$h\",status=\"$s\"} $([[ $st == "$s" ]] && echo 1 || echo 0)"; done
+    done
+    echo "ci_queue_active_runners $active"
+    echo "ci_queue_waiting_jobs $waiting"
+    echo "ci_queue_unrunnable_jobs $unrun"
+    echo "ci_queue_oldest_waiting_seconds $oldest"
+    echo "ci_queue_metrics_last_success_seconds $now"
+  else
+    # keep the last success time, so "writer stale" counts from the last good read
+    t=$(sed -n 's/^ci_queue_metrics_last_success_seconds //p' "$TFDIR/ci_queue.prom" 2>/dev/null | head -n1)
+    [[ $t =~ ^[0-9]+$ ]] && echo "ci_queue_metrics_last_success_seconds $t"
+  fi
+  echo "ci_queue_reach_rules_ok $(reach_ok && echo 1 || echo 0)"
+  t=$(stat -c %Y "$CIQ_DIR/tasks-ok" 2>/dev/null) || t=0
+  echo "ci_queue_tasks_collected_age_seconds{runner_host=\"serp\"} $(( now - t ))"
+  echo "ci_queue_metrics_last_run_seconds $now"
+}
+
+[[ ${CIQ_SOURCE_ONLY:-0} == 1 ]] && return 0 2>/dev/null
+[[ $EUID == 0 && $(ciq_host) == serp ]] || { echo "ci-queue metrics: runs as root on serp only" >&2; exit 2; }
+out=$(mktemp "$TFDIR/.ci_queue.prom.XXXXXX") || exit 1
+# a run stopped by systemd's timeout leaves no temporary file behind (one run at a time: the
+# patterns can only match this run's own files)
+trap 'rm -f "$out" "$CIQ_DIR"/.waiting-seen.?????? "$CIQ_DIR"/.forgejo-view.??????' EXIT
+trap 'exit 143' TERM INT
+render "$(date +%s)" > "$out" && chmod 0644 "$out" && mv -f "$out" "$TFDIR/ci_queue.prom" || { rm -f "$out"; echo "ci-queue metrics: the metric file could not be written" >&2; exit 1; }

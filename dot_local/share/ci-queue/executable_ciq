@@ -11,6 +11,16 @@ CIQ_LIB=${CIQ_LIB:-/usr/local/lib/ci-queue}
 install -d -m 0755 "$CIQ_DIR"
 host=$(ciq_host)
 [[ $host == flattop || $host == serp ]] || { ciq_log "unknown host '$host': doing nothing"; [[ ${1:-} == reconcile ]] && exit 0; exit 1; }
+# Forgejo's own view of the runners, as the metric writer last read it (serp's facts)
+forgejo_view() {
+  local f=$CIQ_DIR/forgejo-view now r s since
+  [[ -r $f ]] || { echo "forgejo_view=none (the metric writer has not run)"; return; }
+  now=$(date +%s)
+  while read -r r s since _; do
+    if [[ $r == written && $s =~ ^[0-9]+$ ]]; then echo "forgejo_view_age=$(( now - s ))s"
+    elif [[ $r =~ ^[a-z]+$ && $s =~ ^[a-z]+$ && $since =~ ^[0-9]+$ ]]; then echo "forgejo_$r=$s for $(( now - since ))s"; fi
+  done < "$f"
+}
 locked() { local w=$1; shift; exec 9>"$CIQ_DIR/lock"; flock -w "$w" 9 || { ciq_log "lock busy for $w s"; return 1; }; "$@"; }
 only() { [[ $host == "$1" ]] || { echo "ciq: '$2' belongs on $1, this is $host" >&2; exit 2; }; }
 sub=${1:-}; shift || true
@@ -53,6 +63,7 @@ case $sub in
     else
       echo "state=$(state_read_local)"
       for h in flattop serp; do echo "hb_$h=$(hb_get $h) age=$(hb_age $h)s"; done
+      forgejo_view
     fi
     if "$CIQ_LIB/doctor" >/dev/null 2>&1; then echo "doctor=ok"; else echo "doctor=FAIL"; fi
     echo "timer=$(systemctl is-active ci-queue-reconcile.timer 2>/dev/null)";;

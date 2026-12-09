@@ -103,6 +103,7 @@ tasks_collect() {
   chmod 0600 "$f" 2>/dev/null          # read only through `sudo ciq tasks`: a job must not see which repositories ran here
   umask "$um"
   (( jr == 1 )) && rm -f "$CIQ_DIR/task-cursor"
+  (( jr == 0 )) && touch "$CIQ_DIR/tasks-ok"      # its age is what the metric writer reports
   return "$jr"
 }
 # Under a lock of its own, so reading the journal never holds the switch's lock.

@@ -11,5 +11,9 @@ install -d -m 0700 /var/lib/ci-queue/secrets
 install -m 0644 "$src/lib.sh" "$dst/lib.sh"
 for f in ciq doctor start-check; do install -m 0755 "$src/$f" "$dst/$f"; done
 for f in ci-queue-reconcile.service ci-queue-reconcile.timer; do install -m 0644 "$src/$f" "/etc/systemd/system/$f"; done
+if [[ $h == serpentii ]]; then      # the metric writer runs on serp only
+  install -m 0755 "$src/metrics" "$dst/metrics"
+  for f in ci-queue-metrics.service ci-queue-metrics.timer; do install -m 0644 "$src/$f" "/etc/systemd/system/$f"; done
+fi
 systemctl daemon-reload
-echo "installed: $(cd "$dst" && sha256sum lib.sh ciq doctor start-check | cut -c1-12,65- | tr '\n' ' ')"
+echo "installed: $(cd "$dst" && sha256sum lib.sh ciq doctor start-check $([[ -e metrics ]] && echo metrics) | cut -c1-12,65- | tr '\n' ' ')"

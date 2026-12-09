@@ -39,6 +39,10 @@ echo keep > "$CIQ_DIR/task-cursor"; rm -f "$CIQ_DIR/tasks"
 t "collect on a timeout: fails, keeps what was read and keeps the cursor" "124 8 eric/a 1796417501 keep" "$(tasks_collect; echo "$? $(tasks_get) $(cat "$CIQ_DIR/task-cursor")")"
 rm -f "$CIQ_DIR/task-cursor"
 journal_new() { :; }
+find "$CIQ_DIR" -name tasks-ok -delete; tasks_collect
+t "a good collection leaves its mark for the metric writer" "yes" "$([[ -e $CIQ_DIR/tasks-ok ]] && echo yes || echo no)"
+find "$CIQ_DIR" -name tasks-ok -delete; ( journal_new() { return 1; }; tasks_collect )
+t "…a failed one does not" "no" "$([[ -e $CIQ_DIR/tasks-ok ]] && echo yes || echo no)"
 t "collect under its own lock" "0" "$(tasks_collect_locked; echo $?)"
 t "…and a failed read comes back through the lock" "1" "$(journal_new() { return 1; }; tasks_collect_locked; echo $?)"
 t "…which is not the switch's lock" "1" "$(ls "$CIQ_DIR" | grep -c '^tasks.lock$')"

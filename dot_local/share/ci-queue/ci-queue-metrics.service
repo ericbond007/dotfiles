@@ -1,0 +1,10 @@
+[Unit]
+Description=Fleet CI queue: write the queue's metrics and Forgejo's view of the runners (serp)
+Documentation=https://wiki.ericbond.net/services/forgejo/
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ci-queue/metrics
+LoadCredentialEncrypted=forgejo-metrics-token:/etc/credstore.encrypted/forgejo-metrics-token
+TimeoutStartSec=50
