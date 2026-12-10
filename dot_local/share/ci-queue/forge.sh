@@ -44,10 +44,12 @@ host_of() { # task id -> flattop | serp | unknown
   local f=0 s=0; grep -qx "$1" <<<"$T_FLATTOP" && f=1; grep -qx "$1" <<<"$T_SERP" && s=1
   if (( f && !s )); then echo flattop; elif (( s && !f )); then echo serp; else echo unknown; fi     # in both lists: unknown
 }
-est_text() { # "left SECONDS N" | "unknown N", host
+est_text() { # "left SECONDS N" | "varies N" | "spread N SECONDS" | "unknown N", host
   local k s n; read -r k s n <<<"$1"
   if [[ $k == left ]]; then echo "left about $(fmt_dur "$s") (median of $n on $2)"
-  else echo "time left unknown (${s:-0} earlier successful runs on $2; 3 needed)"; fi
+  elif [[ $k == spread ]]; then echo "time left unknown (the median of the $s earlier successful runs on $2 that took longer than this one has so far says under 2 minutes are left, but the longest of them took $(fmt_dur "$n") longer than this one has so far)"
+  elif [[ $k == varies ]]; then echo "time left unknown (the $s earlier successful runs on $2 that took longer than this one has so far differ too much: the longest took more than 3 times the shortest; ask again when it has run longer)"
+  else echo "time left unknown (${s:-0} earlier successful runs on $2 that took longer than this one has so far; 3 needed)"; fi
 }
 
 # ---- reads (every string from the API has its control characters replaced by "?") ----------------------------------------------------------------------------------
@@ -116,12 +118,13 @@ job_seconds() {
   (( e >= s )) || return 1
   mkdir -p "${c%/*}" && echo $((e - s)) > "$c"; echo $((e - s))
 }
-# job_history REPO WORKFLOW JOBNAME HOST: up to 10 durations, newest first, of that job's
-# successful runs whose task THAT host's runner took. Looks at no more than the 30 newest
+# job_history REPO WORKFLOW JOBNAME HOST [MIN]: up to 10 durations, newest first, of that job's
+# successful runs whose task THAT host's runner took; with MIN, only durations longer than
+# MIN seconds (and the 10 are counted among those). Looks at no more than the 30 newest
 # successful runs of the workflow (a run counts only if the WHOLE run succeeded; the list is
 # taken as newest first: INFERRED). A successful run's job list is cached.
 job_history() {
-  local repo=$1 wf=$2 name=$3 host=$4 n=0 scanned=0 run c jid tid st nd jn d
+  local repo=$1 wf=$2 name=$3 host=$4 min=${5:--1} n=0 scanned=0 run c jid tid st nd jn d
   while read -r run; do
     (( n >= 10 || scanned >= 30 )) && break; scanned=$((scanned + 1))
     c=$FORGE_CACHE/${repo//\//_}/run-$run.jobs
@@ -132,15 +135,29 @@ job_history() {
     while IFS="$SEP" read -r jid tid st nd jn; do
       [[ $jn == "$name" && $st == success && $(host_of "$tid") == "$host" ]] || continue
       (( n >= 10 )) && break
-      if d=$(job_seconds "$repo" "$jid" "$tid"); then echo "$d"; n=$((n + 1)); fi
+      if d=$(job_seconds "$repo" "$jid" "$tid") && [[ $d =~ ^[0-9]+$ ]] && (( 10#$d > min )); then echo "$((10#$d))"; n=$((n + 1)); fi
     done < "$c"
   done < <(api_get "/repos/$repo/actions/runs?status=success&workflow_id=$(jq -rn --arg w "$wf" '$w | @uri')&limit=50" | jq -r --arg wf "$wf" '(.workflow_runs // [])[] | select(.workflow_id == $wf) | .id')
 }
-# estimate REPO WORKFLOW JOBNAME HOST ELAPSED -> "left SECONDS N" | "unknown N"
-# Fewer than 3 samples: unknown, never a number (design section 6).
+# estimate REPO WORKFLOW JOBNAME HOST ELAPSED -> "left SECONDS N" | "varies N" | "spread N SECONDS" | "unknown N"
+# Only earlier runs that took LONGER than this one has so far are samples (N counts those):
+# a job that is ELAPSED seconds in is not one of the runs that ended sooner. That keeps a
+# gate's 2-second "nothing to test" successes out of a full run's estimate (fireLake,
+# 2026-12-10), and a job that has outrun all its earlier runs reads unknown, not 0:00.
+# Fewer than 3 samples: unknown, never a number (design section 6). Samples whose longest
+# is more than 3 times their shortest: "varies", also never a number: while a run is younger
+# than the short runs, they are still samples, and a median among them would be far too
+# small (a too-small number makes a session tell Dave to wait; unknown makes it ask).
+# "varies" does not cover two kinds of run less than 3 times apart (cache hit and miss), so
+# also: a median that leaves under 2 minutes while the longest sample would leave 4 minutes
+# or more is "spread" (SECONDS = longest less elapsed), again never a number.
 estimate() {
-  local h n m; h=$(job_history "$1" "$2" "$3" "$4"); n=$(grep -c . <<<"$h")
-  if (( n < 3 )); then echo "unknown $n"; else m=$(median <<<"$h"); echo "left $(( m > $5 ? m - $5 : 0 )) $n"; fi
+  local h n m lo hi; h=$(job_history "$1" "$2" "$3" "$4" "$5"); n=$(grep -c . <<<"$h")
+  (( n < 3 )) && { echo "unknown $n"; return; }
+  lo=$(sort -n <<<"$h" | head -1); hi=$(sort -n <<<"$h" | tail -1)
+  (( hi > 3 * lo )) && { echo "varies $n"; return; }
+  m=$(median <<<"$h")
+  if (( m - $5 < 120 && hi - $5 >= 240 )); then echo "spread $n $(( hi - $5 ))"; else echo "left $(( m - $5 )) $n"; fi
 }
 
 # ---- writes ---------------------------------------------------------------------------------

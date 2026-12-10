@@ -34,7 +34,7 @@ t "host_of 0 (no runner yet)" "unknown" "$(host_of 0)"
 t "host_of does not match a prefix" "unknown" "$(host_of 1)"
 t "host_of a task both hosts claim is unknown" "unknown" "$(T_SERP+=$'\n13'; host_of 13)"
 t "est_text with a number" "left about 0:40 (median of 3 on flattop)" "$(est_text "left 40 3" flattop)"
-t "est_text unknown" "time left unknown (2 earlier successful runs on serp; 3 needed)" "$(est_text "unknown 2" serp)"
+t "est_text unknown" "time left unknown (2 earlier successful runs on serp that took longer than this one has so far; 3 needed)" "$(est_text "unknown 2" serp)"
 
 # --- reads (shapes as recorded 2026-12-08, evidence/phase2b2b0/api)
 fx "/user/repos?limit=50" '[{"full_name":"eric/a","has_actions":true},{"full_name":"eric/noact","has_actions":false}]'
@@ -115,12 +115,59 @@ t "history on flattop: its three runs, newest first" "70 80 60" "$(job_history e
 t "history on serp: its two runs" "300 240" "$(job_history eric/a ci.yml "unit tests" serp | tr '\n' ' ' | sed 's/ $//')"
 t "history of a job nobody ran" "" "$(job_history eric/a ci.yml "nope" flattop)"
 t "estimate on flattop: median 70, 30 s in" "left 40 3" "$(estimate eric/a ci.yml "unit tests" flattop 30)"
-t "estimate never goes below zero" "left 0 3" "$(estimate eric/a ci.yml "unit tests" flattop 500)"
+t "a job past all its earlier runs: unknown, never 0:00" "unknown 0" "$(estimate eric/a ci.yml "unit tests" flattop 500)"
+t "history with a minimum equal to a duration leaves that run out" "80" "$(job_history eric/a ci.yml "unit tests" flattop 70)"
+t "a job past its median counts only the longer runs" "unknown 1" "$(estimate eric/a ci.yml "unit tests" flattop 75)"
+# estimate's two guards, on a stubbed history (the stub ignores MIN: every sample is longer than the elapsed time given)
+st() { local e=$1; shift; local s="$*"; ( job_history() { tr ' ' '\n' <<<"$s"; }; estimate x y z serp "$e" ); }
+t "longest exactly 3 times the shortest: a number" "left 770 3" "$(st 30 400 800 1200)"
+t "longest more than 3 times the shortest: varies" "varies 3" "$(st 30 400 800 1201)"
+t "cache hits and misses, 330 s in: the median says 1:27 but a miss has 820 s to go: spread" "spread 10 820" "$(st 330 400 405 410 410 415 420 420 1100 1120 1150)"
+t "three samples, the median 20 s away, the longest 760 s away: spread" "spread 3 760" "$(st 390 400 410 1150)"
+t "a steady job near its end still gets a number" "left 56 3" "$(st 1250 1300 1306 1310)"
+t "under 2 minutes by the median, under 4 by the longest: a number" "left 60 3" "$(st 340 380 400 579)"
+t "the median 119 s away: spread" "spread 3 864" "$(st 286 400 405 1150)"
+t "the median exactly 120 s away: a number" "left 120 3" "$(st 285 400 405 1150)"
+t "the longest exactly 240 s away: spread" "spread 3 240" "$(st 340 380 400 580)"
+t "est_text spread" "time left unknown (the median of the 10 earlier successful runs on serp that took longer than this one has so far says under 2 minutes are left, but the longest of them took 13:40 longer than this one has so far)" "$(est_text "spread 10 820" serp)"
+t "history with a minimum: only longer runs" "70 80" "$(job_history eric/a ci.yml "unit tests" flattop 60 | tr '\n' ' ' | sed 's/ $//')"
 t "estimate with two samples is unknown" "unknown 2" "$(estimate eric/a ci.yml "unit tests" serp 30)"
 t "estimate with no samples is unknown" "unknown 0" "$(estimate eric/a ci.yml "nope" serp 30)"
 t "a successful run's job list is cached" "1" "$(ls "$FORGE_CACHE/eric_a/" | grep -c '^run-5.jobs$')"
 rm -f "$FX/$(key "/repos/eric/a/actions/runs?status=success&workflow_id=ci.yml&limit=50")"
 t "history when the API does not answer: nothing, so unknown" "unknown 0" "$(estimate eric/a ci.yml "unit tests" flattop 30)"
+
+# --- a job with short "nothing to test" runs among its full ones (fireLake's gate, 2026-12-10):
+# serp's tasks 21 to 27; newest first: 2 s, 2 s, 1300 s, 2 s, 1310 s, 2 s, 1306 s
+T_SERP_WAS=$T_SERP; T_SERP=$(printf '%s\n' 21 22 23 24 25 26 27)
+fx "/repos/eric/a/actions/runs?status=success&workflow_id=gate.yml&limit=50" '{"workflow_runs":[{"id":67,"workflow_id":"gate.yml"},{"id":66,"workflow_id":"gate.yml"},{"id":65,"workflow_id":"gate.yml"},{"id":64,"workflow_id":"gate.yml"},{"id":63,"workflow_id":"gate.yml"},{"id":62,"workflow_id":"gate.yml"},{"id":61,"workflow_id":"gate.yml"}]}'
+gate() { fx "/repos/eric/a/actions/runs/$1/jobs" "[{\"id\":$2,\"name\":\"check\",\"status\":\"success\",\"task_id\":$3}]"; job "$2" "$3" success 2026-12-10T10:00:00-05:00 "$4"; }
+gate 67 267 27 2026-12-10T10:00:02-05:00; gate 66 266 26 2026-12-10T10:00:02-05:00; gate 65 265 25 2026-12-10T10:21:40-05:00
+gate 64 264 24 2026-12-10T10:00:02-05:00; gate 63 263 23 2026-12-10T10:21:50-05:00; gate 62 262 22 2026-12-10T10:00:02-05:00
+gate 61 261 21 2026-12-10T10:21:46-05:00
+t "mixed history, all of it" "2 2 1300 2 1310 2 1306" "$(job_history eric/a gate.yml check serp | tr '\n' ' ' | sed 's/ $//')"
+t "mixed history: a run 60 s in is measured against the full runs only" "left 1246 3" "$(estimate eric/a gate.yml check serp 60)"
+t "mixed history: past every earlier run" "unknown 0" "$(estimate eric/a gate.yml check serp 1400)"
+t "mixed history: 2 s in, the short runs no longer count" "left 1304 3" "$(estimate eric/a gate.yml check serp 2)"
+t "mixed history: in its first second the short runs are still samples: no number" "varies 7" "$(estimate eric/a gate.yml check serp 1)"
+t "est_text varies" "time left unknown (the 7 earlier successful runs on serp that took longer than this one has so far differ too much: the longest took more than 3 times the shortest; ask again when it has run longer)" "$(est_text "varies 7" serp)"
+# short runs of 30 s (another repository's early exit) among full ones of about 21 minutes
+fx "/repos/eric/a/actions/runs?status=success&workflow_id=slow.yml&limit=50" '{"workflow_runs":[{"id":75,"workflow_id":"slow.yml"},{"id":74,"workflow_id":"slow.yml"},{"id":73,"workflow_id":"slow.yml"},{"id":72,"workflow_id":"slow.yml"},{"id":71,"workflow_id":"slow.yml"},{"id":70,"workflow_id":"slow.yml"}]}'
+T_SERP=$(printf '%s\n' 40 41 42 43 44 45)
+gate 75 275 45 2026-12-10T10:00:30-05:00; gate 74 274 44 2026-12-10T10:00:30-05:00; gate 73 273 43 2026-12-10T10:21:40-05:00
+gate 72 272 42 2026-12-10T10:00:30-05:00; gate 71 271 41 2026-12-10T10:21:50-05:00; gate 70 270 40 2026-12-10T10:21:46-05:00
+t "30 s short runs: a full run 5 s in gets no number" "varies 6" "$(estimate eric/a slow.yml check serp 5)"
+t "30 s short runs: 29 s in, still no number" "varies 6" "$(estimate eric/a slow.yml check serp 29)"
+t "30 s short runs: 30 s in, the full runs only" "left 1276 3" "$(estimate eric/a slow.yml check serp 30)"
+# a run whose job list cannot be read is skipped: fewer samples, never a wrong number
+rm -f "$FX/$(key /repos/eric/a/actions/runs/73/jobs)" "$FORGE_CACHE/eric_a/run-73.jobs"
+t "one unreadable run among the full ones: unknown" "unknown 2" "$(estimate eric/a slow.yml check serp 30)"
+# 31 newest runs are short, the only full one is older than the 30 that are looked at
+fx "/repos/eric/a/actions/runs?status=success&workflow_id=many.yml&limit=50" "$(jq -cn '{workflow_runs: [range(131;99;-1) | {id: ., workflow_id: "many.yml"}]}')"
+T_SERP=$(seq 1100 1131)
+for r in $(seq 101 131); do gate "$r" "$((r+900))" "$((r+1000))" 2026-12-10T10:00:02-05:00; done; gate 100 1000 1100 2026-12-10T10:21:46-05:00
+t "full runs older than the 30 newest: unknown, not a number" "unknown 0" "$(estimate eric/a many.yml check serp 60)"
+T_SERP=$T_SERP_WAS
 
 # --- rerun_jobs
 fx "/repos/eric/a/actions/runs/40/jobs" '[{"id":41,"name":"a","status":"cancelled","task_id":1},{"id":42,"name":"b","status":"success","task_id":2},{"id":43,"name":"c","status":"cancelled","task_id":3},{"id":44,"name":"d","status":"failure","task_id":4}]'
