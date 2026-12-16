@@ -211,6 +211,55 @@ rm -f "$F/state-cache"; UP=0; offrec_clear
 t "no cache and serp unreachable: assumes serp" "state=serp" "$(reconcile 2>/dev/null | grep -o 'state=[a-z]*')"
 rm -rf "$S"
 
+# --- flattop alone (the solo marker): the off record is the whole state, serp is never called
+CIQ_HOST=flattop; F=$CIQ_DIR; RC=$F/remote-calls; remote() { echo "$1" >> "$RC"; return 255; }
+t "no marker: not solo" "pair" "$(ciq_solo && echo solo || echo pair)"
+touch "$F/solo"
+t "the marker on flattop: solo" "solo" "$(ciq_solo && echo solo || echo pair)"
+t "the marker on serp means nothing" "pair" "$(CIQ_HOST=serp; ciq_solo && echo solo || echo pair)"
+offrec_clear; echo "serp 23 1796862289" > "$F/state-cache"; rm -f "$F/draining" "$RC"; A=inactive; I=""; : > "$log"
+t "solo: no off record: flattop starts, whatever its cache says" "flattop state=flattop off=0 action=start runner=serving mode=solo" "$(reconcile 2>/dev/null)"
+A=active; I=new1
+t "solo: serving and no off record: nothing to do" "action=none runner=serving mode=solo" "$(reconcile 2>/dev/null | grep -o 'action=.*')"
+offrec_write 0 0
+t "solo: an off record drains a serving runner" "off=1 action=drain runner=draining mode=solo" "$(reconcile 2>/dev/null | grep -o 'off=.*')"
+A=inactive; I=""
+t "solo: switched off and stopped: stays stopped" "off=1 action=none runner=stopped mode=solo" "$(reconcile 2>/dev/null | grep -o 'off=.*')"
+offrec_write 5 1; remote() { echo "$1" >> "$RC"; [[ $1 == state-set-if ]] && echo "set serp 6 1"; return 0; }
+reconcile >/dev/null 2>&1          # the two-host path would call serp and rewrite the record as "6 0"
+t "solo: a held-back flag from two-host days is not acted on" "5 1 no" "$(offrec_get) $([[ -e $RC ]] && echo yes || echo no)"
+remote() { echo "$1" >> "$RC"; return 255; }
+echo junk > "$F/off-record"; A=active; I=new1; rm -f "$F/draining"
+t "solo: an off record that does not parse still switches flattop off (a serving runner drains)" "off=1 action=drain" "$(reconcile 2>/dev/null | grep -o 'off=1 action=[a-z]*')"
+offrec_clear; rm -f "$F/draining"; A=active; I=new1; echo new1 > "$F/draining"
+t "solo: switched on while a drain finishes: waits" "action=wait runner=draining mode=solo" "$(reconcile 2>/dev/null | grep -o 'action=.*')"
+rm -f "$F/draining"; A=inactive; I=""; DOC=1
+t "solo: doctor fails: no start" "action=start runner=stopped mode=solo" "$(reconcile 2>/dev/null | grep -o 'action=.*')"
+DOC=0
+t "solo: serp was never called (no state read, no heartbeat)" "no" "$([[ -e $RC ]] && echo yes || echo no)"
+# the unit's start check on flattop
+offrec_clear
+t "solo start check: no off record: allowed" "0" "$(start_check_flattop 2>/dev/null; echo $?)"
+offrec_write 0 0
+t "solo start check: an off record refuses, and says why" "1 ci-queue: start refused on flattop: state 'flattop', off record 1" "$(start_check_flattop 2>"$F/err"; echo "$? $(cat "$F/err")")"
+echo junk > "$F/off-record"
+t "solo start check: an off record that does not parse refuses" "1" "$(start_check_flattop 2>/dev/null; echo $?)"
+rm -f "$F/solo"; offrec_clear; echo "serp 23 1" > "$F/state-cache"
+t "start check without the marker: the cached state decides (serp: refused)" "1" "$(start_check_flattop 2>/dev/null; echo $?)"
+echo "flattop 24 1" > "$F/state-cache"
+t "…(flattop, no off record: allowed)" "0" "$(start_check_flattop 2>/dev/null; echo $?)"
+# setting the marker never switches flattop on
+rm -f "$F/state-cache"; offrec_clear; solo_enable
+t "solo_enable with no off record writes one first: flattop stays off" "0 0 solo off=1" "$(offrec_get) $(ciq_solo && echo solo) $(A=inactive; I=""; reconcile 2>/dev/null | grep -o 'off=[01]')"
+rm -f "$F/solo"; offrec_write 23 0; solo_enable
+t "solo_enable keeps an off record that is there" "23 0 solo" "$(offrec_get) $(ciq_solo && echo solo)"
+t "solo_enable does nothing on serp" "2 no" "$(rm -f "$F/solo"; CIQ_HOST=serp; solo_enable; echo "$? $([[ -e $F/solo ]] && echo yes || echo no)")"
+rm -f "$RC"; A=inactive; I=""; offrec_clear
+rm -f "$F/solo"; rm -f "$F/state-cache"
+t "marker removed: the two-host rules again (serp unreachable, no cache: assumes serp)" "flattop state=serp off=0 action=none runner=stopped" "$(reconcile 2>/dev/null)"
+t "…and serp is called again" "yes" "$([[ -e $RC ]] && echo yes || echo no)"
+rm -f "$RC"
+
 # --- reconcile collects the tasks
 journal_new() { echo '1796417501.278360 flattop forgejo-runner[1]: time="x" level=info msg="task 7 repo is eric/a https://x"'; }
 rm -f "$CIQ_DIR/tasks"; reconcile >/dev/null 2>&1

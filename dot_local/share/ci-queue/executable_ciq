@@ -30,6 +30,9 @@ case $sub in
   state-set-if)  only serp "$sub"; locked 20 state_set_if "${1:-}" "${2:-}";;
   hb-put)        only serp "$sub"; hb_put "${1:-}" "${2:-}";;
   cache-get)     only flattop "$sub"; cache_get;;
+  mode)          if ciq_solo; then echo solo; else echo pair; fi;;     # solo: flattop runs alone (lib.sh)
+  solo-enable)   only flattop "$sub"; locked 110 solo_enable || { ciq_log "solo-enable failed: nothing was changed, or only the off record was written"; exit 1; }
+                 echo "flattop runs alone from now on; off record: $(offrec_get) (switched off until 'ci-queue on')";;
   offrec-get)    only flattop "$sub"; offrec_get;;
   offrec-write)  only flattop "$sub"; locked 110 offrec_write "${1:-}" "${2:-}";;   # may wait out a slow reconcile
   offrec-clear)  only flattop "$sub"; locked 110 offrec_clear;;
@@ -41,8 +44,7 @@ case $sub in
                  locked 20 reconcile || ciq_log "reconcile did not complete"; exit 0;;
   start-check)   # ExecCondition: no lock (the reconciler holds it while it starts the unit)
     if [[ $host == flattop ]]; then
-      state=$(cache_get); off=0; [[ $(offrec_get) == none ]] || off=1
-      start_allowed flattop "${state%% *}" "$off" stale || { ciq_log "start refused on flattop: state '${state%% *}', off record $off"; exit 1; }
+      start_check_flattop || exit 1
     else
       state=$(state_read_local); hbf=$(hb_get flattop)
       start_allowed serp "${state%% *}" 0 "$hbf" || { ciq_log "start refused on serp: state '${state%% *}', flattop's heartbeat says $hbf"; exit 1; }
@@ -59,7 +61,7 @@ case $sub in
   facts)         # one key=value per line, for `ci-queue status`
     echo "host=$host"; echo "runner=$(runner_state)"
     if [[ $host == flattop ]]; then
-      echo "offrec=$(offrec_get)"; echo "cache=$(cache_get)"
+      echo "offrec=$(offrec_get)"; if ciq_solo; then echo "mode=solo"; else echo "cache=$(cache_get)"; fi
     else
       echo "state=$(state_read_local)"
       for h in flattop serp; do echo "hb_$h=$(hb_get $h) age=$(hb_age $h)s"; done

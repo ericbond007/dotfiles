@@ -152,6 +152,87 @@ t "status: the job is listed" "1" "$(jobs_section | grep -c 'RUNNING on flattop'
 rm -f "$FX/$(key "/repos/eric/a/actions/runs?status=running&limit=50")" "$FX/$(key "/repos/eric/a/actions/runs?status=waiting&limit=50")"
 t "status: no run list readable is 'not available', never 'none running'" "1 0" "$(jobs_section | grep -c 'not available: no run list could be read') $(jobs_section | grep -c 'none running')"
 
+# --- flattop alone (flattop answers "solo" to `mode`)
+HLOG=$W/hlog; OFFREC=none; RECRC=0; WRITERC=0
+H() {
+  echo "$*" >> "$HLOG"
+  case "$1 $2" in
+    "flattop mode") echo solo;;
+    "flattop tasks") echo "13 eric/a 100";;
+    "flattop runner-state") echo "$FLAT_RS";;
+    "flattop offrec-write") return "$WRITERC";;
+    "flattop offrec-clear") return 0;;
+    "flattop reconcile") echo "flattop state=flattop off=1 action=drain runner=draining mode=solo"; return "$RECRC";;
+    "flattop facts") printf 'host=flattop\nrunner=%s\noffrec=%s\nmode=solo\ndoctor=%s\ntimer=%s\n' "$FLAT_RS" "$OFFREC" "${DOCTOR:-ok}" "${TIMER:-active}";;
+    "flattop doctor") echo "ok    command git";;
+    *) return 1;;
+  esac
+}
+hcalls() { grep -c "^$1" "$HLOG"; }
+MODE=""; : > "$HLOG"; world pull_request '#12'; FLAT_RS=draining
+out=$( cmd_off 2>&1 ); rc=$?
+t "solo off: writes the off record, reconciles, reports steps 1 to 5" "0 1 1 1 1 1" "$rc $(grep -c '^step 1: flattop runs alone' <<<"$out") $(grep -c '^step 2: flattop: flattop state=flattop off=1' <<<"$out") $(grep -c "^step 3: flattop's runner is draining" <<<"$out") $(grep -c '^step 4: skipped' <<<"$out") $(grep -c '^step 5: flattop is finishing: eric/a' <<<"$out")"
+t "solo off: …the record is '0 0', and serp is never asked" "1 0" "$(hcalls 'flattop offrec-write 0 0') $(hcalls serp)"
+MODE=""; FLAT_RS=serving
+out=$( cmd_off 2>&1 ); rc=$?
+t "solo off: a runner still serving after the reconcile fails step 3" "1 1" "$rc $(grep -c "step 3 FAILED: flattop's runner is 'serving'" <<<"$out")"
+MODE=""; FLAT_RS=draining; WRITERC=1
+out=$( cmd_off 2>&1 ); rc=$?
+t "solo off: an off record that was not taken fails step 2 and says nothing changed" "1 1" "$rc $(grep -c 'step 2 FAILED.*Nothing was changed' <<<"$out")"
+WRITERC=0
+MODE=""; : > "$HLOG"; world pull_request '#12'; AFTERJOBS='[{"id":60,"name":"unit tests","status":"cancelled","task_id":13}]'
+out=$( cmd_off_now 2>&1 ); rc=$?
+t "solo off --now: the run is cancelled and its job queued again, without asking serp" "0 $CANCEL /repos/eric/a/actions/jobs/60/rerun 0" "$rc $(posts) $(hcalls serp)"
+t "solo off --now: …and says the jobs wait for 'ci-queue on'" "1" "$(grep -c "queued again and start after 'ci-queue on'" <<<"$out")"
+MODE=""; world push master
+out=$( cmd_off_now 2>&1 ); rc=$?
+t "solo off --now: a push to the default branch is still not cancelled, and nothing is said about queueing again" "0  0" "$rc $(posts) $(grep -c 'queued again' <<<"$out")"
+MODE=""; : > "$HLOG"
+out=$( cmd_on 2>&1 ); rc=$?
+t "solo on: clears the off record, reconciles, never asks serp" "0 1 1 0 1" "$rc $(hcalls 'flattop offrec-clear') $(hcalls 'flattop reconcile') $(hcalls serp) $(grep -c '^step 5: check with: ci-queue status' <<<"$out")"
+MODE=""; RECRC=1
+out=$( cmd_on 2>&1 ); rc=$?
+t "solo on: a reconcile that fails is step 4 FAILED" "1 1" "$rc $(grep -c 'step 4 FAILED' <<<"$out")"
+RECRC=0
+world pull_request '#12'
+MODE=""; OFFREC="0 0"; FLAT_RS=stopped; out=$( cmd_status 2>&1 ); rc=$?
+t "solo status: switched off and stopped is consistent (rc 0), and says jobs wait" "0 1 1 0" "$rc $(grep -c "switched off (off record: 0 0): jobs wait until 'ci-queue on'" <<<"$out") $(grep -c '^  consistent' <<<"$out") $(grep -c '!!' <<<"$out")"
+MODE=""; OFFREC=none; FLAT_RS=serving; : > "$HLOG"; out=$( cmd_status 2>&1 ); rc=$?
+t "solo status: switched on and serving is consistent; serp is not asked" "0 1 1 0" "$rc $(grep -c 'switched on and its runner is serving' <<<"$out") $(grep -c '^  runner=serving' <<<"$out") $(hcalls serp)"
+MODE=""; FLAT_RS=stopped; out=$( cmd_status 2>&1 ); rc=$?
+t "solo status: switched on but not serving is a !! and rc 1" "1 1" "$rc $(grep -c "!! flattop is switched on but its runner is 'stopped'" <<<"$out")"
+MODE=""; OFFREC="0 0"; FLAT_RS=serving; out=$( cmd_status 2>&1 ); rc=$?
+t "solo status: serving although switched off is a !! and rc 1" "1 1" "$rc $(grep -c "!! flattop's runner is serving although flattop is switched off" <<<"$out")"
+MODE=""; OFFREC=none; DOCTOR=FAIL; out=$( cmd_status 2>&1 ); rc=$?
+t "solo status: a failing doctor is a !!" "1 1" "$rc $(grep -c '!! doctor fails on flattop' <<<"$out")"
+DOCTOR=ok
+out=$( MODE=solo; H() { [[ "$1 $2" == "flattop facts" ]] && printf 'host=flattop\nrunner=stopped\nmode=solo\ndoctor=ok\ntimer=active\n'; }; cmd_status 2>&1 ); rc=$?
+t "solo status: facts without the off record are never 'consistent'" "1 1 0" "$rc $(grep -c "!! flattop's facts are incomplete" <<<"$out") $(grep -c consistent <<<"$out")"
+out=$( MODE=solo; H() { [[ "$1 $2" == "flattop facts" ]] && printf 'host=flattop\nrunner=stopped\noffrec=none\ncache=serp 23 1\ndoctor=ok\ntimer=active\n'; }; cmd_status 2>&1 ); rc=$?
+t "solo status: two-host facts (the marker went away meanwhile) are never 'consistent'" "1 0" "$rc $(grep -c consistent <<<"$out")"
+out=$( MODE=""; FLAT_TASKS_OK=0; H() { case "$1 $2" in "flattop mode") echo solo;; "flattop runner-state") echo draining;; *) return 1;; esac; }; cmd_off_now 2>&1 ); rc=$?
+t "solo off --now: flattop's task list unreadable: refuses, cancels nothing" "1  1" "$rc $(posts) $(grep -c "flattop's task list could not be read" <<<"$out")"
+MODE=""; TIMER=inactive; out=$( cmd_status 2>&1 ); rc=$?
+t "solo status: a stopped reconciler timer is a !!" "1 1" "$rc $(grep -c "!! flattop's reconciler timer is not active" <<<"$out")"
+TIMER=active; MODE=""; : > "$HLOG"; out=$( cmd_doctor 2>&1 ); rc=$?
+t "solo doctor: flattop only" "0 1 0" "$rc $(grep -c '^== flattop' <<<"$out") $(grep -c '^== serp' <<<"$out")"
+# flattop does not answer `mode` (unreachable, or an older helper): the two-host rules, as before
+H() { echo "$*" >> "$HLOG"; return 1; }
+MODE=""; : > "$HLOG"; out=$( cmd_status 2>&1 ); rc=$?
+t "no answer to 'mode': the two-host status, which asks serp and reports both unreachable" "1 1 1" "$rc $(grep -c '!! SERP UNREACHABLE' <<<"$out") $(grep -c '!! FLATTOP UNREACHABLE' <<<"$out")"
+MODE=""; : > "$HLOG"; out=$( cmd_off 2>&1 ); rc=$?
+t "no answer to 'mode': off goes the two-host way (it asks serp to record the state)" "1" "$(hcalls 'serp state-set serp')"
+MODE=""; SERP_RS=serving; FLAT_RS=draining; FLAT_TASKS_OK=1
+H() { # the two hosts again, as at the top of this file
+  case "$1 $2" in
+    "flattop tasks") (( FLAT_TASKS_OK )) && echo "13 eric/a 100";;
+    "serp tasks") echo "31 eric/a 100";;
+    "flattop runner-state") echo "$FLAT_RS";;
+    "serp runner-state") echo "$SERP_RS";;
+    *) return 1;;
+  esac
+}
+
 # --- rerun
 world pull_request '#12'
 t "rerun: a bad repository name is refused" "1 1" "$( (cmd_rerun 'eric/a;x' 5) >/dev/null 2>&1; echo $?) $( (cmd_rerun 'eric/a;x' 5) 2>&1 | grep -c '^ci-queue: usage: ci-queue rerun')"

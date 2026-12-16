@@ -9,6 +9,10 @@ CIQ_SERP_SSH=${CIQ_SERP_SSH:-serpentii}     # never the bare name "serp" (it res
 
 ciq_host() { local h=${CIQ_HOST:-$(hostname -s)}; [[ $h == serpentii ]] && h=serp; echo "$h"; }
 ciq_log() { echo "ci-queue: $*" >&2; }
+# Flattop alone (design change 75): while flattop holds this marker there is no second host.
+# flattop's runner follows its own off record and nothing else, and serp is never called.
+# No marker (or any other host): the two-host rules below, unchanged.
+ciq_solo() { [[ $(ciq_host) == flattop && -e $CIQ_DIR/solo ]]; }
 
 # ---- the recorded state (serp): one line "host counter epoch" ---------------------------
 state_valid() { [[ $1 =~ ^(flattop|serp)\ [0-9]+\ [0-9]+$ ]]; }
@@ -59,6 +63,13 @@ offrec_get() {
 }
 offrec_write() { [[ $1 =~ ^[0-9]+$ && $2 =~ ^[01]$ ]] || return 2; echo "$1 $2" > "$CIQ_DIR/.off-record.tmp" && mv -f "$CIQ_DIR/.off-record.tmp" "$CIQ_DIR/off-record"; }
 offrec_clear() { rm -f "$CIQ_DIR/off-record"; }
+# solo_enable: set the marker (flattop only). It never switches flattop ON: with no off
+# record it writes one first, so the runner stays off (or drains) until `ci-queue on`.
+solo_enable() {
+  [[ $(ciq_host) == flattop ]] || return 2
+  if [[ $(offrec_get) == none ]]; then offrec_write 0 0 || return 1; fi
+  touch "$CIQ_DIR/solo"
+}
 
 # ---- the runner on this host -------------------------------------------------------------
 unit_prop() { systemctl show "$CIQ_UNIT" -p "$1" --value 2>/dev/null; }      # replaced in the tests
@@ -189,11 +200,22 @@ start_allowed() {
   else [[ $2 == serp || $4 != serving ]]; fi
 }
 
+# start_check_flattop: the unit's start check on flattop (exit status; says why it refuses).
+# Alone: allowed exactly when there is no off record. Otherwise the cached state decides too.
+start_check_flattop() {
+  local state off=0
+  if ciq_solo; then state="flattop 0 0"; else state=$(cache_get); fi
+  [[ $(offrec_get) == none ]] || off=1
+  start_allowed flattop "${state%% *}" "$off" stale || { ciq_log "start refused on flattop: state '${state%% *}', off record $off"; return 1; }
+}
+
 # ---- one reconciler run ---------------------------------------------------------------------
 reconcile() {
-  local host line state off=0 offc flag rs act hbf=stale r fj=unknown fjfor=0 upfor=0 absent=0
-  host=$(ciq_host)
-  if [[ $host == flattop ]]; then
+  local host line state off=0 offc flag rs act hbf=stale r fj=unknown fjfor=0 upfor=0 absent=0 solo=0
+  host=$(ciq_host); ciq_solo && solo=1          # asked once: the whole run follows one answer
+  if (( solo )); then
+    state=flattop; [[ $(offrec_get) == none ]] || off=1     # alone: the off record is the whole state
+  elif [[ $host == flattop ]]; then
     if line=$(remote state-get 2>/dev/null) && state_valid "${line% invalid}"; then
       # serp reads an invalid state as serp: so must flattop, also later from its cache
       if [[ $line == *" invalid" ]]; then cache_put "serp 0 0"; else cache_put "$line"; fi
@@ -224,12 +246,13 @@ reconcile() {
              # let the start settle (start check, clean-up), so the heartbeat below is the outcome
              for _ in 1 2 3 4 5 6 7 8 9 10; do [[ $(unit_prop ActiveState) == activating ]] || break; sleep 1; done
            else ciq_log "doctor FAILS on $host: not starting the runner"; fi;;
-    drain) ciq_log "draining the runner (state $state, off record $off, flattop heartbeat $hbf$([[ $host == serp && $state != serp ]] && echo ", Forgejo lists flattop $fj for ${upfor}s"))"; runner_drain || ciq_log "drain signal failed";;
+    drain) ciq_log "draining the runner (state $state, off record $off$( (( solo )) || echo ", flattop heartbeat $hbf")$([[ $host == serp && $state != serp ]] && echo ", Forgejo lists flattop $fj for ${upfor}s"))"; runner_drain || ciq_log "drain signal failed";;
   esac
   rs=$(runner_state)
-  if [[ $host == flattop ]]; then remote hb-put flattop "$rs" >/dev/null 2>&1 || ciq_log "heartbeat not written: serp unreachable"
+  if (( solo )); then :                                     # alone: nobody reads a heartbeat
+  elif [[ $host == flattop ]]; then remote hb-put flattop "$rs" >/dev/null 2>&1 || ciq_log "heartbeat not written: serp unreachable"
   else hb_put serp "$rs"; fi
-  echo "$host state=$state off=$off action=$act runner=$rs"
+  echo "$host state=$state off=$off action=$act runner=$rs$( (( solo )) && echo " mode=solo")"
   flock -u 9 2>/dev/null     # the switch's work is done: give its lock back before the journal is read
   tasks_collect_locked || ciq_log "the runner's task lines were not collected (journal read failed or timed out)"
   return 0

@@ -17,6 +17,14 @@ H() { # H <flattop|serp> <ciq arguments…>
   fi
 }
 die() { echo "ci-queue: $*" >&2; exit 1; }
+# solo: does flattop run alone (design change 75)? flattop is asked once per call. No answer,
+# an older helper, or any answer but "solo" reads as the two-host rules. (One more call to
+# flattop for status, off, on and doctor: about 5 s more from another host while flattop is away.)
+MODE=""
+solo() {
+  if [[ -z $MODE ]]; then MODE=$(H flattop mode 2>/dev/null) || MODE=pair; [[ $MODE == solo ]] || MODE=pair; fi
+  [[ $MODE == solo ]]
+}
 
 # ---- Forgejo's view (jobs, hosts, time left). Without it everything else still works. ----
 SHARE=${CIQ_SHARE:-$HOME/.local/share/ci-queue}
@@ -31,7 +39,8 @@ forge_up() { # token, plus the task ids each host's runner has taken (read fresh
   (( FORGE_OK )) && return 0
   forge_token || return 1
   T_FLATTOP=$(H flattop tasks 2>/dev/null | cut -d' ' -f1) || { T_OK=0; FORGE_WHY+="flattop's task list could not be read (its jobs show as 'unknown'). "; }
-  T_SERP=$(H serp tasks 2>/dev/null | cut -d' ' -f1) || FORGE_WHY+="serp's task list could not be read (its jobs show as 'unknown'). "
+  if solo; then T_SERP=""
+  else T_SERP=$(H serp tasks 2>/dev/null | cut -d' ' -f1) || FORGE_WHY+="serp's task list could not be read (its jobs show as 'unknown'). "; fi
   FORGE_OK=1
 }
 job_line() { # one forge_jobs row -> one line of text
@@ -83,8 +92,35 @@ off_step5() {
   while IFS= read -r r <&3; do echo "step 5: flattop is finishing: $(job_line "$r")"; done 3<<<"$rows"
 }
 
+# status while flattop runs alone: flattop's facts, the jobs, and what does not fit together.
+# Switched off is a wanted state (rc 0); on but not serving is not.
+cmd_status_solo() {
+  local ff rc=0 off=1 rs
+  ff=$(H flattop facts 2>/dev/null) || ff="unreachable=yes"
+  echo "== flattop (runs alone: there is no second runner, and serp is not asked)"; sed 's/^/  /' <<<"$ff"
+  jobs_section
+  echo "== summary"
+  if [[ $ff == unreachable=yes ]]; then echo "  !! FLATTOP UNREACHABLE"; return 1; fi
+  # facts that are not the one-host kind, or lack the off record, say nothing: never "consistent"
+  if ! grep -q '^mode=solo$' <<<"$ff" || ! grep -q '^offrec=' <<<"$ff"; then
+    echo "  !! flattop's facts are incomplete or no longer say it runs alone: run 'ci-queue status' again"; return 1
+  fi
+  grep -q '^offrec=none$' <<<"$ff" && off=0
+  rs=$(sed -n 's/^runner=//p' <<<"$ff")
+  if (( off )); then
+    echo "  flattop is switched off (off record: $(sed -n 's/^offrec=//p' <<<"$ff")): jobs wait until 'ci-queue on'"
+    [[ $rs == serving ]] && { echo "  !! flattop's runner is serving although flattop is switched off (it drains at its next reconcile, within a minute)"; rc=1; }
+  elif [[ $rs == serving ]]; then echo "  flattop is switched on and its runner is serving"
+  else echo "  !! flattop is switched on but its runner is '${rs:-unknown}' (if it was just switched on, or is finishing an earlier drain, look again in 2 minutes)"; rc=1; fi
+  grep -q '^doctor=FAIL' <<<"$ff" && { echo "  !! doctor fails on flattop (ci-queue doctor)"; rc=1; }
+  grep -q '^timer=active' <<<"$ff" || { echo "  !! flattop's reconciler timer is not active"; rc=1; }
+  (( rc == 0 )) && echo "  consistent"
+  return $rc
+}
+
 cmd_status() {
   local ff sf state hbf cache rc=0
+  if solo; then cmd_status_solo; return; fi
   ff=$(H flattop facts 2>/dev/null) || ff="unreachable=yes"
   sf=$(H serp facts 2>/dev/null) || sf="unreachable=yes"
   echo "== serp";    sed 's/^/  /' <<<"$sf"
@@ -113,8 +149,25 @@ cmd_status() {
   return $rc
 }
 
+# off while flattop runs alone: the off record is all there is. The step numbers match the
+# two-host `off`, because the fleet rule names them. The record is written as "0 0": a
+# held-back flag from two-host days is dropped (flattop stays off either way).
+cmd_off_solo() {
+  local rs
+  echo "step 1: flattop runs alone: there is no other host to record the switch on"
+  H flattop offrec-write 0 0 || die "step 2 FAILED: flattop did not take its off record (unreachable, or its lock stayed busy), so its runner may still be SERVING. Nothing was changed."
+  H flattop reconcile | sed 's/^/step 2: flattop: /'
+  rs=$(H flattop runner-state) || die "step 3 FAILED: flattop stopped answering"
+  [[ $rs == draining || $rs == stopped ]] || die "step 3 FAILED: flattop's runner is '$rs', not draining or stopped"
+  echo "step 3: flattop's runner is $rs"
+  echo "step 4: skipped (there is no second runner: jobs wait until 'ci-queue on')"
+  OFF_FLAG=0
+  off_step5
+}
+
 cmd_off() {
   local line counter flag=0 rs src
+  if solo; then cmd_off_solo; return; fi
   line=$(H serp state-set serp 2>/dev/null); src=$?
   if (( src == 0 )) && [[ -n $line ]]; then
     counter=$(awk '{print $2}' <<<"$line"); echo "step 1: recorded: $line"
@@ -142,22 +195,29 @@ cmd_off() {
 }
 
 # off --now: after a completed `off`, cancel the run that holds flattop's job and re-run its
-# cancelled jobs, which serp then takes. Only on Dave's word. Nothing is cancelled unless
+# cancelled jobs, which serp then takes (flattop alone: they wait in Forgejo for `ci-queue on`,
+# and the check on serp's runner is skipped). Only on Dave's word. Nothing is cancelled unless
 # serp's runner is serving (otherwise nobody would take the re-run) and flattop's job can
 # be identified. A run that tests a push to the default branch is not cancelled.
 cmd_off_now() {
   local rows r repo run jid tid st jn wf host created trig ref def code s cur all facts tries rc=0 seen=" " sr="" pre="off --now: flattop is switched off, but nothing was cancelled"
   unset FORGE_DEADLINE
-  (( OFF_FLAG )) && die "$pre: serp did not record the state, so no runner would take a re-run. Once 'ci-queue status' shows serp serving, run 'ci-queue off --now' again."
-  forge_token || die "$pre: $FORGE_WHY"          # asked first: a refusal that needs no waiting comes at once
-  for _ in $(seq 1 15); do sr=$(H serp runner-state 2>/dev/null) || { sr=""; break; }; [[ $sr == serving ]] && break; sleep 2; done
-  [[ $sr == serving ]] || die "$pre: serp's runner is '${sr:-unreachable}', so nobody would take the re-run"
+  if solo; then
+    # alone: nobody takes the re-run now. It waits in Forgejo and starts after `ci-queue on`.
+    forge_token || die "$pre: $FORGE_WHY"
+  else
+    (( OFF_FLAG )) && die "$pre: serp did not record the state, so no runner would take a re-run. Once 'ci-queue status' shows serp serving, run 'ci-queue off --now' again."
+    forge_token || die "$pre: $FORGE_WHY"          # asked first: a refusal that needs no waiting comes at once
+    for _ in $(seq 1 15); do sr=$(H serp runner-state 2>/dev/null) || { sr=""; break; }; [[ $sr == serving ]] && break; sleep 2; done
+    [[ $sr == serving ]] || die "$pre: serp's runner is '${sr:-unreachable}', so nobody would take the re-run"
+  fi
   forge_up || die "$pre: $FORGE_WHY"
   (( T_OK )) || die "$pre: flattop's task list could not be read, so its job cannot be identified"
   all=$(running_rows) || die "off --now: flattop is switched off, but nothing was cancelled: Forgejo's API did not answer"
   rows=$(of_host flattop <<<"$all")
   [[ -z $rows && -n $(of_host unknown <<<"$all") ]] && die "$pre: a running job's host is not known, so it cannot be told whether it is flattop's (look at 'ci-queue status')"
   [[ -z $rows ]] && { echo "now: flattop holds no job: nothing to cancel"; return 0; }
+  local told=0
   while IFS= read -r r <&3; do
     IFS="$SEP" read -r repo run jid tid st jn wf host created trig ref def <<<"$r"
     [[ $seen == *" $repo#$run "* ]] && continue
@@ -175,6 +235,7 @@ cmd_off_now() {
     cur=$(jobs_of "$repo" "$run") || { echo "now: $repo run $run: its job list could not be read again: nothing cancelled"; rc=1; continue; }
     [[ -n $(awk -F"$SEP" -v j="$jid" -v t="$tid" '$1 == j && $2 == t && $3 == "running"' <<<"$cur") ]] ||
       { echo "now: $repo run $run: flattop's job is no longer running: nothing cancelled"; continue; }
+    if solo && (( ! told )); then told=1; echo "now: flattop runs alone: the jobs of a cancelled run are queued again and start after 'ci-queue on'"; fi
     code=$(api_post "/repos/$repo/actions/runs/$run/cancel")
     tries=45; [[ $code == 204 ]] || tries=5      # no clear answer: the cancel may still have taken effect, so look
     s=unreadable                      # 204 is also the answer for a finished run: read the status
@@ -207,8 +268,20 @@ cmd_rerun() {
   echo "run $run now reads: $(run_status "$repo" "$run" || echo unreadable)"
 }
 
+cmd_on_solo() {
+  H flattop runner-state >/dev/null 2>&1 || die "step 1: flattop cannot be reached. Nothing was changed."
+  echo "step 1: flattop reachable (it runs alone: serp is not asked)"
+  H flattop offrec-clear || die "step 2 FAILED: off record not cleared. Nothing was changed."
+  echo "step 2: flattop's off record cleared"
+  echo "step 3: nothing to record elsewhere"
+  H flattop reconcile | sed 's/^/step 4: flattop: /'
+  (( PIPESTATUS[0] == 0 )) || die "step 4 FAILED: flattop did not reconcile; its timer will within a minute"
+  echo "step 5: check with: ci-queue status (flattop's runner reads 'serving' within about 2 minutes)"
+}
+
 cmd_on() {
   local line
+  if solo; then cmd_on_solo; return; fi
   H flattop runner-state >/dev/null 2>&1 || die "step 1: flattop cannot be reached. Nothing was changed."
   H serp state-get >/dev/null 2>&1 || die "step 1: serp cannot be reached. Nothing was changed."
   echo "step 1: both hosts reachable"
@@ -221,8 +294,9 @@ cmd_on() {
 }
 
 cmd_doctor() {
-  local rc=0
-  for h in flattop serp; do echo "== $h"; H "$h" doctor | sed 's/^/  /' ; (( ${PIPESTATUS[0]} == 0 )) || rc=1; done
+  local rc=0 hosts="flattop serp"
+  solo && hosts=flattop
+  for h in $hosts; do echo "== $h"; H "$h" doctor | sed 's/^/  /' ; (( ${PIPESTATUS[0]} == 0 )) || rc=1; done
   return $rc
 }
 
