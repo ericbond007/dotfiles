@@ -48,15 +48,9 @@ case $sub in
     else
       state=$(state_read_local); hbf=$(hb_get flattop)
       start_allowed serp "${state%% *}" 0 "$hbf" || { ciq_log "start refused on serp: state '${state%% *}', flattop's heartbeat says $hbf"; exit 1; }
-      # Phase 2b-1a: the job-reach rules must be in force
-      fail() { ciq_log "start refused: $1 (fix: systemctl reload-or-restart fleetci-firewall)"; exit 1; }
-      out=$(nft list chain inet fleetci output 2>/dev/null) || fail "table inet fleetci is not loaded"
-      u=$(id -u forgejo-runner 2>/dev/null) || fail "account forgejo-runner not found"
-      grep -q "meta skuid $u jump runner_out" <<<"$out" || fail "the output chain does not send uid $u's packets to runner_out"
-      nft list chain inet fleetci runner_out 2>/dev/null | grep -q 'c_out_rej.*jump out_rej' || fail "runner_out does not end in its reject"
-      nft list chain inet fleetci runner_lo >/dev/null 2>&1 || fail "chain runner_lo is missing"
-      nft list set inet fleetci allowed_cg 2>/dev/null | grep -q '"system.slice/docker.service"' || fail "docker's cgroup is not in the allowed set"
     fi
+    # the job-reach rules must be in force (serp since Phase 2b-1a, flattop since 2b-1b)
+    why=$(reach_refusal "$host") || { ciq_log "start refused: $why (fix: systemctl reload-or-restart fleetci-firewall)"; exit 1; }
     exit 0;;
   facts)         # one key=value per line, for `ci-queue status`
     echo "host=$host"; echo "runner=$(runner_state)"

@@ -49,6 +49,34 @@ t "…which is not the switch's lock" "1" "$(ls "$CIQ_DIR" | grep -c '^tasks.loc
 rm -f "$CIQ_DIR/tasks"; t "tasks_get with no file prints nothing" "" "$(tasks_get)"
 journal_new() { :; }
 
+# --- the job-reach rules (nft and id are replaced: what each listing says is in N_*)
+nft() {
+  case "$*" in
+    "list chain inet fleetci output")     [[ -n $N_OUT ]] && echo "$N_OUT";;
+    "list chain inet fleetci runner_out") [[ -n $N_RO ]] && echo "$N_RO";;
+    "list chain inet fleetci runner_lo")  [[ -n $N_LO ]];;
+    "list set inet fleetci allowed_cg")   [[ -n $N_CG ]] && echo "$N_CG";;
+    "list chain inet fleetci forward")    [[ -n $N_FW ]] && echo "$N_FW";;
+    "list chain inet fleetci containers") [[ -n $N_CT ]] && echo "$N_CT";;
+    *) return 9;;
+  esac
+}
+id() { [[ $* == "-u forgejo-runner" && -n $N_UID ]] && echo "$N_UID"; }
+rules() { N_UID=942; N_OUT='meta skuid 942 jump runner_out'; N_RO='counter name "c_out_rej" jump out_rej'; N_LO=1; N_CG='elements = { "system.slice/docker.service" }'
+          N_FW='iifname { "br-*", "docker0" } jump containers'; N_CT='counter name "c_ct_rej" jump out_rej'; }
+rr() { local o; o=$(reach_refusal "$1"); echo "$? $o"; }
+rules;              t "reach: all in force on flattop" "0 " "$(rr flattop)"
+rules; N_FW= N_CT=; t "reach: serp does not need the container chains here" "0 " "$(rr serp)"
+rules; N_OUT=;      t "reach: no table" "1 table inet fleetci is not loaded" "$(rr flattop)"
+rules; N_UID=;      t "reach: no account" "1 account forgejo-runner not found" "$(rr flattop)"
+rules; N_UID=915;   t "reach: the rules name another uid" "1 the output chain does not send uid 915's packets to runner_out" "$(rr flattop)"
+rules; N_RO='accept'; t "reach: runner_out without its reject" "1 runner_out does not end in its reject" "$(rr flattop)"
+rules; N_LO=;       t "reach: no loopback chain" "1 chain runner_lo is missing" "$(rr serp)"
+rules; N_CG='x';    t "reach: docker not in the set" "1 docker's cgroup is not in the allowed set" "$(rr serp)"
+rules; N_FW=;       t "reach: flattop without its forward chain" "1 the forward chain does not send the containers' packets to their rules" "$(rr flattop)"
+rules; N_CT='accept'; t "reach: flattop's container rules without their reject" "1 the containers' rules do not end in their reject" "$(rr flattop)"
+unset -f nft id
+
 # --- state file
 t "missing state reads serp+invalid" "serp 0 0 invalid" "$(state_read_local)"
 echo "garbage" > "$CIQ_DIR/active-host";        t "garbage is invalid" "serp 0 0 invalid" "$(state_read_local)"
