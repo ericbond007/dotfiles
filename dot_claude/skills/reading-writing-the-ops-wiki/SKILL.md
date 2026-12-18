@@ -42,7 +42,7 @@ Predictable layout — guess the path by topic before searching:
 - **`hosts/`** — one page per host: wanda · serp · living-pi · flattop · balganor (dead, decommissioned 2026-10-25 — historical page) · bondo (decommissioned 2026-10-07, back on the LAN since 2026-11-03 with only some of its old jobs running).
 - **`services/`** — one page per service at `services/<name>.md` (authelia, lldap, jail, ntfy, matrix, element, openclaw, homeassistant, media, books, pihole, homepage, netscan, email, music-search, navidrome, ups, meters, …). Start at `services/index.md` (the service map).
 - **`howto/`** — add-service · secrets-management · config-version-control · external-access · troubleshooting.
-- **`reference/`** — **incidents** (append here after a maintenance/incident pass) · security · backups · config-files · ports · devices · aws.
+- **`reference/`** — **incidents** (since 2026-12-18 `incidents.md` is an index, one line per entry; the entries are on one page per month, `incidents-YYYY-MM.md`, newest first. An older pointer "`reference/incidents.md` → 2026-10-25" means the entry of that date, found through the index) · security · backups · config-files · ports · devices · aws.
 - **`plans/` · `projects/` · `specs/`** — longer-form planning and spec docs.
 
 ## Writing
@@ -90,5 +90,9 @@ Hardening that's already in place (so a stray root commit no longer hard-breaks 
 
 - **Before** non-trivial work on a fleet subsystem → read its page first (same reflex as grepping a config).
 - **After** changing a subsystem → update its page, then build + commit.
-- After a maintenance/incident pass → append to `reference/incidents.md`.
+- **After** changing a subsystem that has sub-pages → check its group in `mkdocs.yml`'s `nav:` first. Since 2026-12-18 several large pages are split: the main page holds the current state, topic pages hold their own current material (`services/ci-queue.md` for the CI runners, `services/jail-scanner.md`, `hosts/serp-dns-standby.md`, …), and `<name>-history.md` holds finished changes. Put a current fact on the main or topic page that covers it, and a finished change on the history page or in the incident log.
+- After a maintenance/incident pass → add an incident entry, in two places:
+    - **The entry:** on its month's page, `reference/incidents-YYYY-MM.md`, as the first H2 below the page's intro (newest first): `## YYYY-MM-DD — title`.
+    - **Its index line:** in `reference/incidents.md`, at the top of that month's list: `- [YYYY-MM-DD — title](incidents-YYYY-MM.md#<anchor>)`. The anchor is MkDocs's slug of the H2; copy the shape of an existing line, and after `mkdocs build` check that the anchor exists in `site/reference/incidents-YYYY-MM/index.html`.
+    - **A new month** needs three more things; copy each from the newest existing month: the page itself (`# Incidents: <Month> YYYY` plus the one-line intro that links back to the index), a nav line directly after `- Incidents: reference/incidents.md` (`- "Incidents: <Month> YYYY": reference/incidents-YYYY-MM.md`, newest month first), and an index section above the previous month (`## <Month> YYYY`, then `Page: [Incidents: <Month> YYYY](incidents-YYYY-MM.md)`).
 - Whenever Dave says "check the wiki", "what does the wiki say about X", "write this up in the wiki", or references a runbook / post-mortem.
