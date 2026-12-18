@@ -204,16 +204,22 @@ start_allowed() {
 # are in force; otherwise prints the first thing wrong and fails. flattop's table also confines
 # the containers: serp does that in its own firewall, which this does not look at.
 reach_refusal() {
+  # each listing is read whole before it is searched: a pipe into `grep -q` ends nft with a
+  # closed pipe when grep leaves early, and under the caller's pipefail that reads as a refusal
   local out u
   out=$(nft list chain inet fleetci output 2>/dev/null) || { echo "table inet fleetci is not loaded"; return 1; }
   u=$(id -u forgejo-runner 2>/dev/null) || { echo "account forgejo-runner not found"; return 1; }
   grep -q "meta skuid $u jump runner_out" <<<"$out" || { echo "the output chain does not send uid $u's packets to runner_out"; return 1; }
-  nft list chain inet fleetci runner_out 2>/dev/null | grep -q 'c_out_rej.*jump out_rej' || { echo "runner_out does not end in its reject"; return 1; }
+  out=$(nft list chain inet fleetci runner_out 2>/dev/null)
+  grep -q 'c_out_rej.*jump out_rej' <<<"$out" || { echo "runner_out does not end in its reject"; return 1; }
   nft list chain inet fleetci runner_lo >/dev/null 2>&1 || { echo "chain runner_lo is missing"; return 1; }
-  nft list set inet fleetci allowed_cg 2>/dev/null | grep -q '"system.slice/docker.service"' || { echo "docker's cgroup is not in the allowed set"; return 1; }
+  out=$(nft list set inet fleetci allowed_cg 2>/dev/null)
+  grep -q '"system.slice/docker.service"' <<<"$out" || { echo "docker's cgroup is not in the allowed set"; return 1; }
   [[ $1 == flattop ]] || return 0
-  nft list chain inet fleetci forward 2>/dev/null | grep -q 'docker0.*jump containers' || { echo "the forward chain does not send the containers' packets to their rules"; return 1; }
-  nft list chain inet fleetci containers 2>/dev/null | grep -q 'c_ct_rej.*jump out_rej' || { echo "the containers' rules do not end in their reject"; return 1; }
+  out=$(nft list chain inet fleetci forward 2>/dev/null)
+  grep -q 'docker0.*jump containers' <<<"$out" || { echo "the forward chain does not send the containers' packets to their rules"; return 1; }
+  out=$(nft list chain inet fleetci containers 2>/dev/null)
+  grep -q 'c_ct_rej.*jump out_rej' <<<"$out" || { echo "the containers' rules do not end in their reject"; return 1; }
 }
 # start_check_flattop: the unit's start check on flattop (exit status; says why it refuses).
 # Alone: allowed exactly when there is no off record. Otherwise the cached state decides too.

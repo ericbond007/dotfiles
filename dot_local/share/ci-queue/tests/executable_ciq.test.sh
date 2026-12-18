@@ -55,7 +55,7 @@ nft() {
     "list chain inet fleetci output")     [[ -n $N_OUT ]] && echo "$N_OUT";;
     "list chain inet fleetci runner_out") [[ -n $N_RO ]] && echo "$N_RO";;
     "list chain inet fleetci runner_lo")  [[ -n $N_LO ]];;
-    "list set inet fleetci allowed_cg")   [[ -n $N_CG ]] && echo "$N_CG";;
+    "list set inet fleetci allowed_cg")   [[ -n $N_CG ]] || return 1; echo "$N_CG"; if [[ -n ${N_CG2:-} ]]; then sleep 0.2; echo "$N_CG2"; fi;;
     "list chain inet fleetci forward")    [[ -n $N_FW ]] && echo "$N_FW";;
     "list chain inet fleetci containers") [[ -n $N_CT ]] && echo "$N_CT";;
     *) return 9;;
@@ -72,6 +72,10 @@ rules; N_UID=;      t "reach: no account" "1 account forgejo-runner not found" "
 rules; N_UID=915;   t "reach: the rules name another uid" "1 the output chain does not send uid 915's packets to runner_out" "$(rr flattop)"
 rules; N_RO='accept'; t "reach: runner_out without its reject" "1 runner_out does not end in its reject" "$(rr flattop)"
 rules; N_LO=;       t "reach: no loopback chain" "1 chain runner_lo is missing" "$(rr serp)"
+# two entries print as two lines: grep -q leaves at the first, nft dies of the closed pipe (141),
+# and under the caller's pipefail that was read as "not in the set" (seen on serp, 2026-12-18)
+rules; N_CG='elements = { "system.slice/docker.service",'; N_CG2='"system.slice/forgejo-runner.service" }'
+t "reach: two entries in the set, under pipefail" "0 " "$(set -o pipefail; rr serp)"; N_CG2=
 rules; N_CG='x';    t "reach: docker not in the set" "1 docker's cgroup is not in the allowed set" "$(rr serp)"
 rules; N_FW=;       t "reach: flattop without its forward chain" "1 the forward chain does not send the containers' packets to their rules" "$(rr flattop)"
 rules; N_CT='accept'; t "reach: flattop's container rules without their reject" "1 the containers' rules do not end in their reject" "$(rr flattop)"

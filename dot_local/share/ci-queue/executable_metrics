@@ -29,11 +29,8 @@ adm_get() {
 # as_list JSON: the body as a JSON array; null reads as [] (how some handlers send an empty
 # list); anything else fails.
 as_list() { jq -ce 'if . == null then [] elif type == "array" then . else error("not a list") end' <<<"$1" 2>/dev/null || { echo "ci-queue metrics: an answer from Forgejo is not a JSON list" >&2; return 1; }; }
-reach_ok() {   # the job-reach rules are loaded (three of the runner's start checks). Replaced in the tests.
-  local u; u=$(id -u forgejo-runner 2>/dev/null) || return 1
-  nft list chain inet fleetci output 2>/dev/null | grep -q "meta skuid $u jump runner_out" &&
-    nft list chain inet fleetci runner_out 2>/dev/null | grep -q 'c_out_rej.*jump out_rej' &&
-    nft list set inet fleetci allowed_cg 2>/dev/null | grep -q '"system.slice/docker.service"'
+reach_ok() {   # the job-reach rules are loaded: the runner's own start check (lib.sh). Replaced in the tests.
+  reach_refusal serp >/dev/null
 }
 
 # runner_rows JSON: one line per registered runner "name status labels,…" (labels without
